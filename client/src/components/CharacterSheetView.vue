@@ -1,6 +1,45 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
-import type { CharacterSheet, Technique, Skill, Weapon, AttributeName } from '../types/character';
+import { ref, computed, watch } from 'vue';
+import type {
+  CharacterSheet,
+  Technique,
+  Skill,
+  Weapon,
+  AttributeName,
+  AptitudeCategoryKey,
+  AptitudeLevels,
+  SelectedAptitude,
+  InventoryItem,
+  InventoryItemCategory
+} from '../types/character';
+import { OFFICIAL_APTITUDES, DEFAULT_APTITUDE_LEVELS } from '../types/character';
+import { SPECIALIZATION_BLOCKS, type SpecializationBlockInfo } from '../data/specializationAbilities';
+import {
+  APTITUDE_SIGLA_BY_KEY,
+  APTITUDE_CATEGORY_LABELS,
+  APTITUDE_ACTION_LABELS,
+  OFFICIAL_APTITUDE_ABILITIES,
+  DOMAIN_AND_BARRIER_RULES,
+  calculateEarnedAptitudePoints,
+  getAptitudeLiveMetrics,
+  getAptitudeExecutableAction
+} from '../data/aptitudes';
+import {
+  ALL_WEAPON_CATALOG,
+  UNIFORM_CATALOG,
+  SHIELD_CATALOG,
+  TOOLKIT_CATALOG,
+  SPECIAL_ITEMS_CATALOG,
+  GRADE_EQUIPMENT_BUDGET,
+  INVENTORY_CATEGORY_LABELS,
+  isPhysicalWeapon,
+  getWeaponDefaultSpaces,
+  getWeaponDefaultCost,
+  calculateCarryLimit,
+  calculateUsedSpaces,
+  getOverloadState,
+  calculateEquippedEffects
+} from '../data/equipment';
 import { 
   calculateModifier, 
   calculateSkillBonus,
@@ -22,11 +61,36 @@ const emit = defineEmits<{
   (e: 'update-sheet', sheet: CharacterSheet): void;
 }>();
 
-// Mutable local vitals
+// Mutable local vitals, aptitudes & inventory
 const currentHp = ref(props.sheet.status.currentHp);
 const currentPe = ref(props.sheet.status.currentPe);
+const aptitudes = ref<AptitudeLevels>({
+  ...DEFAULT_APTITUDE_LEVELS,
+  ...(props.sheet.aptitudes || {})
+});
+const localWeapons = ref<Weapon[]>(
+  props.sheet.weapons ? JSON.parse(JSON.stringify(props.sheet.weapons)) : []
+);
+const localInventory = ref<InventoryItem[]>(
+  props.sheet.inventory ? JSON.parse(JSON.stringify(props.sheet.inventory)) : []
+);
 
-const activeTab = ref<'geral' | 'ataques' | 'tecnicas' | 'pericias' | 'pessoal'>('geral');
+watch(
+  () => props.sheet,
+  (next) => {
+    currentHp.value = next.status.currentHp;
+    currentPe.value = next.status.currentPe;
+    aptitudes.value = {
+      ...DEFAULT_APTITUDE_LEVELS,
+      ...(next.aptitudes || {})
+    };
+    localWeapons.value = next.weapons ? JSON.parse(JSON.stringify(next.weapons)) : [];
+    localInventory.value = next.inventory ? JSON.parse(JSON.stringify(next.inventory)) : [];
+  },
+  { deep: true }
+);
+
+const activeTab = ref<'geral' | 'ataques' | 'tecnicas' | 'talentos' | 'pericias' | 'inventario' | 'pessoal'>('geral');
 
 // Selected technique for detailed pop-up (Requisito 19)
 const selectedTechModal = ref<Technique | null>(null);
@@ -76,10 +140,97 @@ const alterPe = (amount: number) => {
   emitSheetUpdateDebounced();
 };
 
+const setAptitudeLevel = (key: AptitudeCategoryKey, lvl: number) => {
+  aptitudes.value[key] = Math.max(0, Math.min(5, Math.floor(lvl)));
+  emitSheetUpdateDebounced();
+};
+
+const actionNotice = ref<string | null>(null);
+const showDomainRulesSheet = ref(false);
+
+const triggerActionNotice = (msg: string) => {
+  actionNotice.value = msg;
+  setTimeout(() => {
+    if (actionNotice.value === msg) actionNotice.value = null;
+  }, 4500);
+};
+
+const sheetSelectedAptitudes = computed<SelectedAptitude[]>(() => props.sheet.selectedAptitudes || []);
+const totalAptitudeLevels = computed(() =>
+  Object.values(aptitudes.value).reduce((sum, val) => sum + (Number(val) || 0), 0)
+);
+const earnedAptitudePoints = computed(() =>
+  calculateEarnedAptitudePoints(props.sheet.progression.level, props.sheet.talents || [])
+);
+
+const aptitudeLiveContext = computed(() => ({
+  level: props.sheet.progression.level,
+  trainingBonus: props.sheet.progression.trainingBonus,
+  aptitudes: aptitudes.value,
+  attributes: props.sheet.attributes,
+  selectedAptitudes: sheetSelectedAptitudes.value,
+  specialization: props.sheet.build.specialization
+}));
+
+const getSheetAptitudeLiveMetric = (aptitudeId: string) => {
+  return getAptitudeLiveMetrics(aptitudeId, aptitudeLiveContext.value);
+};
+
+const getSheetAptitudeAction = (aptitudeId: string) => {
+  return getAptitudeExecutableAction(aptitudeId, aptitudeLiveContext.value);
+};
+
+const getAptitudeActionTag = (aptitudeId: string) => {
+  const def = OFFICIAL_APTITUDE_ABILITIES.find(a => a.id === aptitudeId);
+  if (!def?.acao) return null;
+  return APTITUDE_ACTION_LABELS[def.acao] || def.acao;
+};
+
+const activateAptitude = (apt: SelectedAptitude) => {
+  const action = getSheetAptitudeAction(apt.aptitudeId);
+  if (!action) return;
+
+  if (action.peCost > 0 && currentPe.value < action.peCost) {
+    const resourceName = props.sheet.build.isRestricted ? 'Estamina' : 'PE';
+    triggerActionNotice(`${resourceName} insuficiente! ${apt.name} custa ${action.peCost} (você tem ${currentPe.value}).`);
+    return;
+  }
+
+  if (action.peCost > 0) {
+    alterPe(-action.peCost);
+  }
+
+  if (action.rollFormula) {
+    const entry = diceRollerFormula(
+      action.rollFormula,
+      `Aptidão: ${apt.name}`,
+      action.rollCategory || 'personalizado'
+    );
+    rollLog.value.unshift({
+      label: entry.label,
+      text: entry.breakdown,
+      total: entry.total,
+      isCrit: entry.isCrit
+    });
+    if (rollLog.value.length > 5) rollLog.value.pop();
+
+    if (action.healsSelf) {
+      alterHp(Math.max(1, entry.total));
+    }
+  } else {
+    rollLog.value.unshift({
+      label: `Aptidão: ${apt.name}`,
+      text: `${action.effectText}${action.peCost > 0 ? ` (-${action.peCost} PE)` : ''}`,
+      total: action.peCost
+    });
+    if (rollLog.value.length > 5) rollLog.value.pop();
+  }
+};
+
 const useTechnique = (tech: Technique) => {
   if (tech.peCost > 0 && currentPe.value < tech.peCost) {
     const resourceName = props.sheet.build.isRestricted ? 'Estamina' : 'PE';
-    alert(`${resourceName} insuficiente! Esta habilidade custa ${tech.peCost} (você tem ${currentPe.value}).`);
+    triggerActionNotice(`${resourceName} insuficiente! ${tech.name} custa ${tech.peCost} (você tem ${currentPe.value}).`);
     return;
   }
   alterPe(-tech.peCost);
@@ -91,18 +242,28 @@ const useTechnique = (tech: Technique) => {
       total: entry.total,
       isCrit: entry.isCrit
     });
+    if (rollLog.value.length > 5) rollLog.value.pop();
   } else {
     rollLog.value.unshift({
       label: `Técnica Ativada`,
       text: `${tech.name} (-${tech.peCost} ${props.sheet.build.isRestricted ? 'Estamina' : 'PE'})`,
       total: tech.peCost
     });
+    if (rollLog.value.length > 5) rollLog.value.pop();
   }
 };
 
 const getSkillBonus = (sk: Skill) => {
   const attrScore = props.sheet.attributes[sk.attribute] ?? 10;
-  return calculateSkillBonus(attrScore, sk.training, props.sheet.progression.trainingBonus, sk.otherBonus || 0);
+  let extra = sk.otherBonus || 0;
+  if (
+    sk.name === 'Furtividade' &&
+    !props.sheet.build.isRestricted &&
+    sheetSelectedAptitudes.value.some(a => a.aptitudeId === 'aura-controlada')
+  ) {
+    extra += Math.floor((Number(aptitudes.value.aura) || 0) / 2);
+  }
+  return calculateSkillBonus(attrScore, sk.training, props.sheet.progression.trainingBonus, extra);
 };
 
 const rollSkill = (sk: Skill) => {
@@ -142,15 +303,56 @@ const rollSavingThrow = (attr: AttributeName, label: string) => {
 
 const spellSaveDC = computed(() => {
   let keyAttrScore = props.sheet.attributes.inteligencia;
+  const chosenKey = props.sheet.specializationChoices?.keyAttribute;
   const spec = props.sheet.build.specialization?.toLowerCase() || '';
-  if (spec.includes('suporte')) {
-    keyAttrScore = props.sheet.attributes.sabedoria;
+  if (chosenKey && props.sheet.attributes[chosenKey] !== undefined) {
+    keyAttrScore = props.sheet.attributes[chosenKey];
+  } else if (spec.includes('suporte')) {
+    keyAttrScore = Math.max(props.sheet.attributes.sabedoria, props.sheet.attributes.presenca);
   } else if (spec.includes('controlador')) {
     keyAttrScore = Math.max(props.sheet.attributes.inteligencia, props.sheet.attributes.presenca);
   } else if (props.sheet.build.isRestricted || spec.includes('lutador') || spec.includes('combate')) {
     keyAttrScore = Math.max(props.sheet.attributes.forca, props.sheet.attributes.destreza);
   }
   return calculateSaveDC(keyAttrScore, props.sheet.progression.trainingBonus);
+});
+
+// Habilidades de Especialização
+const showBaseSpecFeatures = ref(false);
+
+const activeSpecBlock = computed<SpecializationBlockInfo | undefined>(() => {
+  if (props.sheet.build.isRestricted) {
+    return SPECIALIZATION_BLOCKS.find(b => b.id === 'restringido');
+  }
+  const specName = props.sheet.build.specialization?.toLowerCase() || '';
+  return (
+    SPECIALIZATION_BLOCKS.find(b => b.name.toLowerCase() === specName) ||
+    SPECIALIZATION_BLOCKS.find(b => specName.includes(b.name.toLowerCase()))
+  );
+});
+
+const selectedSpecAbilities = computed(() => props.sheet.specializationAbilities || []);
+
+const unlockedBaseSpecFeatures = computed(() => {
+  if (!activeSpecBlock.value) return [];
+  return activeSpecBlock.value.baseFeatures.filter(
+    bf => props.sheet.progression.level >= bf.minLevel
+  );
+});
+
+const specChoiceSummaryChips = computed(() => {
+  const ch = props.sheet.specializationChoices;
+  if (!ch) return [];
+  const chips: string[] = [];
+  if (ch.keyAttribute) chips.push(`Atributo-Chave: ${ch.keyAttribute.toUpperCase()}`);
+  if (ch.apogeu) chips.push(`Apogeu: ${ch.apogeu}`);
+  if (ch.maneuvers?.length) chips.push(`Manobras: ${ch.maneuvers.join(', ')}`);
+  if (ch.combatStyles?.length) chips.push(`Estilos: ${ch.combatStyles.join(', ')}`);
+  if (ch.postures?.length) chips.push(`Posturas: ${ch.postures.join(', ')}`);
+  if (ch.controllerImprovements?.length) chips.push(`Melhorias: ${ch.controllerImprovements.join(', ')}`);
+  if (ch.advancedSupports?.length) chips.push(`Apoios: ${ch.advancedSupports.join(', ')}`);
+  if (ch.heavenlyGifts?.length) chips.push(`Dádivas do Céu: ${ch.heavenlyGifts.join(', ')}`);
+  return chips;
 });
 
 // Jogadas de Ataque & Teste de Armas
@@ -190,6 +392,251 @@ const rollWeaponDamage = (weapon: Weapon, isCritRoll: boolean = false) => {
   if (rollLog.value.length > 5) rollLog.value.pop();
 };
 
+// Inventário computado e ações interativas na Ficha
+const physicalWeapons = computed(() => localWeapons.value.filter(isPhysicalWeapon));
+const usedSpaces = computed(() => calculateUsedSpaces(localWeapons.value, localInventory.value));
+const carryLimit = computed(() =>
+  calculateCarryLimit(props.sheet.attributes.forca, props.sheet.inventoryCapacityBonus || 0)
+);
+const overloadState = computed(() => getOverloadState(usedSpaces.value, carryLimit.value));
+const equippedEffects = computed(() => calculateEquippedEffects(localInventory.value));
+const gradeBudget = computed(
+  () => GRADE_EQUIPMENT_BUDGET[props.sheet.progression.grade] || GRADE_EQUIPMENT_BUDGET['Quarto Grau']
+);
+const totalInventoryCount = computed(() => physicalWeapons.value.length + localInventory.value.length);
+
+const showQuickInvAdd = ref(false);
+const quickInvSearch = ref('');
+const quickInvFilter = ref<'todos' | 'uniforme' | 'escudo' | 'kit' | 'acessorio' | 'farmaco' | 'mistura' | 'talisma' | 'espiritual' | 'arma'>('todos');
+const quickCustomItem = ref<{
+  name: string;
+  category: InventoryItemCategory;
+  quantity: number;
+  spaces: number;
+  cost: number;
+  summary: string;
+}>({
+  name: '',
+  category: 'outro',
+  quantity: 1,
+  spaces: 1,
+  cost: 0,
+  summary: ''
+});
+
+const quickCatalogEntries = computed(() => {
+  const q = quickInvSearch.value.trim().toLowerCase();
+  const entries: {
+    key: string;
+    name: string;
+    category: InventoryItemCategory | 'arma';
+    spaces: number;
+    cost: number;
+    summary: string;
+    onAdd: () => void;
+  }[] = [];
+
+  const cat = quickInvFilter.value;
+  if (cat === 'todos' || cat === 'uniforme') {
+    for (const u of UNIFORM_CATALOG) {
+      entries.push({
+        key: `sv-u-${u.id}`,
+        name: u.nome,
+        category: 'uniforme',
+        spaces: u.espacos,
+        cost: u.custo,
+        summary: u.resumo,
+        onAdd: () => {
+          localInventory.value.push({
+            id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            catalogId: u.id,
+            name: u.nome,
+            category: 'uniforme',
+            quantity: 1,
+            spaces: u.espacos,
+            cost: u.custo,
+            equipped: true,
+            summary: u.resumo,
+            defenseBonus: u.bonusDefesa,
+            dexPenalty: u.penalidade
+          });
+          emitSheetUpdateDebounced();
+        }
+      });
+    }
+  }
+  if (cat === 'todos' || cat === 'escudo') {
+    for (const s of SHIELD_CATALOG) {
+      entries.push({
+        key: `sv-s-${s.id}`,
+        name: s.nome,
+        category: 'escudo',
+        spaces: s.espacos,
+        cost: s.custo,
+        summary: `${s.resumo} (Dano ${s.dano})`,
+        onAdd: () => {
+          localInventory.value.push({
+            id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            catalogId: s.id,
+            name: s.nome,
+            category: 'escudo',
+            quantity: 1,
+            spaces: s.espacos,
+            cost: s.custo,
+            equipped: true,
+            summary: `${s.resumo} (Dano ${s.dano})`,
+            rdBonus: s.rd,
+            dexPenalty: s.penalidade
+          });
+          emitSheetUpdateDebounced();
+        }
+      });
+    }
+  }
+  if (cat === 'todos' || cat === 'kit') {
+    for (const k of TOOLKIT_CATALOG) {
+      entries.push({
+        key: `sv-k-${k.id}`,
+        name: k.nome,
+        category: 'kit',
+        spaces: k.espacos,
+        cost: k.custo,
+        summary: `Cria: ${k.cria.join(', ')}. ${k.limites}`,
+        onAdd: () => {
+          localInventory.value.push({
+            id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            catalogId: k.id,
+            name: k.nome,
+            category: 'kit',
+            quantity: 1,
+            spaces: k.espacos,
+            cost: k.custo,
+            equipped: false,
+            summary: `Cria: ${k.cria.join(', ')}. ${k.limites}`
+          });
+          emitSheetUpdateDebounced();
+        }
+      });
+    }
+  }
+  for (const sp of SPECIAL_ITEMS_CATALOG) {
+    if (cat === 'todos' || cat === sp.categoria) {
+      entries.push({
+        key: `sv-sp-${sp.id}`,
+        name: sp.nome,
+        category: sp.categoria,
+        spaces: sp.espacos,
+        cost: sp.custo,
+        summary: sp.efeito,
+        onAdd: () => {
+          const existing = localInventory.value.find(
+            (e) => e.catalogId === sp.id && sp.categoria !== 'acessorio'
+          );
+          if (existing) {
+            existing.quantity = (Number(existing.quantity) || 1) + 1;
+          } else {
+            localInventory.value.push({
+              id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+              catalogId: sp.id,
+              name: sp.nome,
+              category: sp.categoria,
+              quantity: 1,
+              spaces: sp.espacos,
+              cost: sp.custo,
+              equipped: sp.categoria === 'acessorio',
+              summary: sp.efeito,
+              maxHpBonus: sp.maxHpBonus,
+              cdBonus: sp.cdBonus
+            });
+          }
+          emitSheetUpdateDebounced();
+        }
+      });
+    }
+  }
+  if (cat === 'arma') {
+    for (const wp of ALL_WEAPON_CATALOG.filter(w => w.tier !== 'desarmado')) {
+      entries.push({
+        key: `sv-w-${wp.catalogId}`,
+        name: wp.name,
+        category: 'arma',
+        spaces: wp.spaces,
+        cost: wp.cost,
+        summary: `${wp.damageDice} (${wp.damageType}) · Crítico ${wp.critical} · ${wp.range}`,
+        onAdd: () => {
+          const { weaponKind: _wk, tier: _t, ...weaponFields } = wp;
+          localWeapons.value.push({
+            id: `wp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+            ...JSON.parse(JSON.stringify(weaponFields)),
+            quantity: 1,
+            equipped: true
+          });
+          emitSheetUpdateDebounced();
+        }
+      });
+    }
+  }
+
+  if (!q) return entries;
+  return entries.filter(
+    (e) =>
+      e.name.toLowerCase().includes(q) ||
+      e.summary.toLowerCase().includes(q) ||
+      INVENTORY_CATEGORY_LABELS[e.category].toLowerCase().includes(q)
+  );
+});
+
+const alterWeaponQuantity = (wp: Weapon, delta: number) => {
+  wp.quantity = Math.max(1, (Number(wp.quantity ?? 1) || 1) + delta);
+  emitSheetUpdateDebounced();
+};
+
+const toggleWeaponEquipped = (wp: Weapon) => {
+  wp.equipped = wp.equipped === false;
+  emitSheetUpdateDebounced();
+};
+
+const removeSheetWeapon = (id: string) => {
+  localWeapons.value = localWeapons.value.filter(w => w.id !== id);
+  emitSheetUpdateDebounced();
+};
+
+const alterItemQuantity = (item: InventoryItem, delta: number) => {
+  const next = (Number(item.quantity) || 1) + delta;
+  if (next <= 0) {
+    localInventory.value = localInventory.value.filter(i => i.id !== item.id);
+  } else {
+    item.quantity = next;
+  }
+  emitSheetUpdateDebounced();
+};
+
+const toggleItemEquipped = (item: InventoryItem) => {
+  item.equipped = item.equipped === false;
+  emitSheetUpdateDebounced();
+};
+
+const removeSheetInventoryItem = (id: string) => {
+  localInventory.value = localInventory.value.filter(i => i.id !== id);
+  emitSheetUpdateDebounced();
+};
+
+const addQuickCustomItem = () => {
+  if (!quickCustomItem.value.name.trim()) return;
+  localInventory.value.push({
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    name: quickCustomItem.value.name.trim(),
+    category: quickCustomItem.value.category,
+    quantity: Math.max(1, Number(quickCustomItem.value.quantity) || 1),
+    spaces: Math.max(0, Number(quickCustomItem.value.spaces) || 0),
+    cost: Math.max(0, Number(quickCustomItem.value.cost) || 0),
+    equipped: quickCustomItem.value.category === 'acessorio' || quickCustomItem.value.category === 'uniforme' || quickCustomItem.value.category === 'escudo',
+    summary: quickCustomItem.value.summary.trim()
+  });
+  quickCustomItem.value = { name: '', category: 'outro', quantity: 1, spaces: 1, cost: 0, summary: '' };
+  emitSheetUpdateDebounced();
+};
+
 function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): T {
   let t: ReturnType<typeof setTimeout> | null = null;
   return ((...args: Parameters<T>) => {
@@ -199,12 +646,56 @@ function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): T {
 }
 
 const emitSheetUpdateDebounced = debounce(() => {
+  const prevEquip = calculateEquippedEffects(props.sheet.inventory || []);
+  const prevUsed = calculateUsedSpaces(props.sheet.weapons || [], props.sheet.inventory || []);
+  const prevOverload = getOverloadState(
+    prevUsed,
+    calculateCarryLimit(props.sheet.attributes.forca, props.sheet.inventoryCapacityBonus || 0)
+  );
+
+  const nextEquip = equippedEffects.value;
+  const nextOverload = overloadState.value;
+
+  const prevHasAuraMacica =
+    !props.sheet.build.isRestricted &&
+    (props.sheet.selectedAptitudes || []).some(a => a.aptitudeId === 'aura-macica');
+  const prevAuraMacica = prevHasAuraMacica ? (Number(props.sheet.aptitudes?.aura) || 0) : 0;
+  const nextAuraMacica = prevHasAuraMacica ? (Number(aptitudes.value.aura) || 0) : 0;
+
+  const updatedMaxHp = Math.max(
+    1,
+    props.sheet.status.maxHp + (nextEquip.maxHpBonus - prevEquip.maxHpBonus)
+  );
+  const updatedDefense = Math.max(
+    0,
+    props.sheet.status.defense +
+      (nextEquip.defenseBonus - prevEquip.defenseBonus) +
+      (nextOverload.defensePenalty - prevOverload.defensePenalty) +
+      (nextAuraMacica - prevAuraMacica)
+  );
+  const updatedMovement = Math.max(
+    0,
+    props.sheet.status.movement + (nextOverload.movementPenalty - prevOverload.movementPenalty)
+  );
+  const updatedRd = Math.max(
+    0,
+    props.sheet.status.damageReduction + (nextEquip.rdBonus - prevEquip.rdBonus)
+  );
+
   emit('update-sheet', {
     ...props.sheet,
+    aptitudes: { ...aptitudes.value },
+    weapons: localWeapons.value,
+    inventory: localInventory.value,
     status: {
       ...props.sheet.status,
-      currentHp: currentHp.value,
-      currentPe: currentPe.value
+      currentHp: Math.min(currentHp.value, updatedMaxHp),
+      maxHp: updatedMaxHp,
+      soulIntegrity: updatedMaxHp,
+      currentPe: currentPe.value,
+      defense: updatedDefense,
+      movement: updatedMovement,
+      damageReduction: updatedRd
     }
   });
 }, 400);
@@ -586,7 +1077,15 @@ const emitSheetUpdateDebounced = debounce(() => {
         :class="{ active: activeTab === 'tecnicas' }" 
         @click="activeTab = 'tecnicas'"
       >
-        Técnicas & Votos ({{ (sheet.techniques?.length || 0) + (sheet.bindingVows?.length || 0) }})
+        Aptidões, Técnicas & Votos ({{ (sheet.selectedAptitudes?.length || 0) + (sheet.techniques?.length || 0) + (sheet.bindingVows?.length || 0) }})
+      </button>
+      <button 
+        type="button" 
+        class="s-tab-btn" 
+        :class="{ active: activeTab === 'talentos' }" 
+        @click="activeTab = 'talentos'"
+      >
+        Talentos ({{ sheet.talents?.length || 0 }})
       </button>
       <button 
         type="button" 
@@ -595,6 +1094,14 @@ const emitSheetUpdateDebounced = debounce(() => {
         @click="activeTab = 'pericias'"
       >
         Perícias ({{ sheet.skills?.length || 0 }})
+      </button>
+      <button 
+        type="button" 
+        class="s-tab-btn" 
+        :class="{ active: activeTab === 'inventario' }" 
+        @click="activeTab = 'inventario'"
+      >
+        Inventário ({{ totalInventoryCount }})
       </button>
       <button 
         type="button" 
@@ -617,6 +1124,102 @@ const emitSheetUpdateDebounced = debounce(() => {
         <div v-if="sheet.build.specializationTrait" class="trait-display-card">
           <h3 class="trait-header-title">Especialização · {{ sheet.build.specialization }}</h3>
           <p class="trait-text">{{ sheet.build.specializationTrait }}</p>
+        </div>
+      </div>
+
+      <!-- Habilidades de Especialização -->
+      <div class="sheet-spec-section">
+        <div class="sheet-aptitudes-header">
+          <div>
+            <h3 class="subsection-header">
+              Habilidades de Especialização ({{ selectedSpecAbilities.length }})
+            </h3>
+          </div>
+          <button
+            v-if="activeSpecBlock"
+            type="button"
+            class="btn-details"
+            @click="showBaseSpecFeatures = !showBaseSpecFeatures"
+          >
+            {{ showBaseSpecFeatures ? 'Ocultar Habilidades Base' : `Ver Habilidades Base Desbloqueadas (${unlockedBaseSpecFeatures.length})` }}
+          </button>
+        </div>
+
+        <div v-if="specChoiceSummaryChips.length > 0" class="sv-spec-choices-row">
+          <span v-for="chip in specChoiceSummaryChips" :key="chip" class="sv-spec-choice-chip">
+            {{ chip }}
+          </span>
+        </div>
+
+        <div v-if="showBaseSpecFeatures && activeSpecBlock" class="sv-base-spec-box">
+          <div class="sv-base-spec-grid">
+            <div v-for="bf in unlockedBaseSpecFeatures" :key="bf.name" class="sv-base-spec-card">
+              <div class="sv-base-spec-top">
+                <strong>{{ bf.name }}</strong>
+                <span class="sv-lvl-pill">Nv {{ bf.minLevel }} · p. {{ bf.page }}</span>
+              </div>
+              <p class="sv-base-spec-desc">{{ bf.description }}</p>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="selectedSpecAbilities.length > 0" class="sv-spec-abilities-grid">
+          <div v-for="ab in selectedSpecAbilities" :key="ab.instanceId" class="sv-spec-ability-card">
+            <div class="sv-spec-ab-top">
+              <span class="sv-spec-ab-name">{{ ab.name }}</span>
+              <div class="sv-spec-ab-tags">
+                <span class="sv-spec-origin-badge" :class="ab.specializationId">
+                  {{ SPECIALIZATION_BLOCKS.find(b => b.id === ab.specializationId)?.name || ab.specializationId }}
+                </span>
+                <span class="sv-lvl-pill">Nv {{ ab.minLevel }}+</span>
+                <span v-if="ab.page" class="sv-lvl-pill">p. {{ ab.page }}</span>
+              </div>
+            </div>
+            <div v-if="ab.selectedOption" class="sv-apt-choice" style="align-self: flex-start; margin-bottom: 0.45rem;">
+              Escolha: {{ ab.selectedOption }}
+            </div>
+            <p class="sv-base-spec-desc">{{ ab.description }}</p>
+          </div>
+        </div>
+        <p v-else class="sv-spec-empty">
+          Nenhuma habilidade de especialização selecionada ainda. Edite a ficha na aba <strong>3. Habilidades de Especialização</strong> para escolher.
+        </p>
+      </div>
+
+      <!-- Níveis de Aptidão Amaldiçoada -->
+      <div v-if="!sheet.build.isRestricted" class="sheet-aptitudes-section">
+        <div class="sheet-aptitudes-header">
+          <h3 class="subsection-header">Níveis de Aptidão Amaldiçoada</h3>
+          <span class="aptitude-hint">
+            {{ totalAptitudeLevels }} distribuídos · {{ earnedAptitudePoints.total }} ganhos (clique 0–5 para ajustar)
+          </span>
+        </div>
+        <div class="sheet-aptitudes-grid">
+          <div v-for="apt in OFFICIAL_APTITUDES" :key="apt.key" class="sheet-aptitude-card">
+            <div class="sa-top">
+              <div class="sa-name-wrap">
+                <span class="sa-sigla-chip">{{ APTITUDE_SIGLA_BY_KEY[apt.key] }}</span>
+                <span class="sa-name">{{ apt.name }}</span>
+              </div>
+              <span class="sa-badge">Nível {{ aptitudes[apt.key] }} / 5</span>
+            </div>
+            <p class="sa-desc">{{ apt.description }}</p>
+            <div class="sa-pips">
+              <button
+                v-for="lvl in [0, 1, 2, 3, 4, 5]"
+                :key="lvl"
+                type="button"
+                class="sa-pip-btn"
+                :class="{
+                  active: aptitudes[apt.key] === lvl,
+                  filled: lvl > 0 && aptitudes[apt.key] >= lvl
+                }"
+                @click="setAptitudeLevel(apt.key, lvl)"
+              >
+                {{ lvl }}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -767,8 +1370,92 @@ const emitSheetUpdateDebounced = debounce(() => {
       </div>
     </div>
 
-    <!-- TAB: TÉCNICAS E VOTOS (#16 & #20) -->
+    <!-- TAB: APTIDÕES, TÉCNICAS E VOTOS (#16 & #20) -->
     <div v-if="activeTab === 'tecnicas'" class="sheet-tab-content">
+      <div v-if="actionNotice" class="sv-action-notice">
+        {{ actionNotice }}
+      </div>
+
+      <!-- Aptidões Amaldiçoadas Adquiridas -->
+      <div v-if="!sheet.build.isRestricted" class="sv-aptitudes-block">
+        <div class="section-top-row">
+          <div>
+            <h2 class="sub-tab-title">Aptidões Amaldiçoadas ({{ sheetSelectedAptitudes.length }})</h2>
+            <p class="sub-tab-desc">Fórmulas calculadas em tempo real conforme seus níveis de aptidão (AU, CL, BAR, DOM, ER) e atributos.</p>
+          </div>
+          <button
+            type="button"
+            class="btn-details"
+            @click="showDomainRulesSheet = !showDomainRulesSheet"
+          >
+            {{ showDomainRulesSheet ? 'Ocultar Regras de Domínio' : 'Regras de Domínios & Barreiras' }}
+          </button>
+        </div>
+
+        <div v-if="showDomainRulesSheet" class="sv-domain-rules-box">
+          <div class="sv-domain-rules-grid">
+            <div class="sv-domain-rule-card">
+              <h4>Confronto de Domínios</h4>
+              <ul>
+                <li v-for="(item, idx) in DOMAIN_AND_BARRIER_RULES.confronto" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div class="sv-domain-rule-card">
+              <h4>Contestação de Domínio</h4>
+              <ul>
+                <li v-for="(item, idx) in DOMAIN_AND_BARRIER_RULES.contestacao" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div class="sv-domain-rule-card">
+              <h4>Barreiras & Cortinas</h4>
+              <ul>
+                <li v-for="(item, idx) in DOMAIN_AND_BARRIER_RULES.barreirasECortinas" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div class="sv-domain-rule-card">
+              <h4>Exaustão de Técnica</h4>
+              <div v-for="(ex, idx) in DOMAIN_AND_BARRIER_RULES.exaustao" :key="idx" class="sv-exaustao-row">
+                <span>{{ ex.tipo }}</span>
+                <strong>{{ ex.rodadas }}</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="sheetSelectedAptitudes.length > 0" class="full-tech-grid" style="margin-bottom: 1.75rem;">
+          <div v-for="apt in sheetSelectedAptitudes" :key="apt.instanceId" class="full-tech-card sv-apt-card">
+            <div class="ft-header">
+              <div>
+                <span class="ft-name">{{ apt.name }}</span>
+                <span class="sv-apt-cat" :class="apt.category">
+                  {{ APTITUDE_CATEGORY_LABELS[apt.category] }}
+                </span>
+                <span v-if="getAptitudeActionTag(apt.aptitudeId)" class="ft-action-badge">
+                  {{ getAptitudeActionTag(apt.aptitudeId) }}
+                </span>
+              </div>
+              <span v-if="apt.selectedOption" class="sv-apt-choice">{{ apt.selectedOption }}</span>
+            </div>
+
+            <div v-if="getSheetAptitudeLiveMetric(apt.aptitudeId)" class="sv-apt-metric">
+              {{ getSheetAptitudeLiveMetric(apt.aptitudeId) }}
+            </div>
+
+            <p class="ft-desc">{{ apt.summary }}</p>
+
+            <div v-if="getSheetAptitudeAction(apt.aptitudeId)" class="ft-actions">
+              <button type="button" class="btn-use-tech" @click="activateAptitude(apt)">
+                {{ getSheetAptitudeAction(apt.aptitudeId)?.buttonLabel }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="empty-note" style="margin-bottom: 1.75rem;">
+          Nenhuma aptidão amaldiçoada selecionada. Clique em "Editar Ficha" para escolher aptidões na aba 6.
+        </div>
+      </div>
+
       <div class="section-top-row">
         <h2 class="sub-tab-title">Técnicas Amaldiçoadas & Feitiços</h2>
       </div>
@@ -822,6 +1509,35 @@ const emitSheetUpdateDebounced = debounce(() => {
       </div>
     </div>
 
+    <!-- TAB: TALENTOS -->
+    <div v-if="activeTab === 'talentos'" class="sheet-tab-content">
+      <div class="section-top-row">
+        <div>
+          <h2 class="sub-tab-title">Talentos do Personagem</h2>
+          <p class="sub-tab-desc">Talentos gerais e de origem adquiridos (Livro Básico v1.1b).</p>
+        </div>
+      </div>
+
+      <div v-if="sheet.talents && sheet.talents.length > 0" class="sheet-talents-grid">
+        <div v-for="tal in sheet.talents" :key="tal.instanceId" class="sheet-talent-card">
+          <div class="st-view-header">
+            <h4 class="st-view-name">{{ tal.name }}</h4>
+            <span class="st-view-cat" :class="tal.category">
+              {{ tal.category === 'origem' ? 'Origem' : 'Geral' }}
+            </span>
+          </div>
+          <div v-if="tal.selectedOption" class="st-view-choice">
+            Escolha: <strong>{{ tal.selectedOption }}</strong>
+          </div>
+          <p class="st-view-summary">{{ tal.summary }}</p>
+        </div>
+      </div>
+
+      <div v-else class="empty-note">
+        Nenhum talento selecionado. Clique em "Editar Ficha" para adicionar talentos na aba 7.
+      </div>
+    </div>
+
     <!-- TAB: PERÍCIAS (20 Perícias Oficiais) -->
     <div v-if="activeTab === 'pericias'" class="sheet-tab-content">
       <div class="section-top-row">
@@ -860,6 +1576,199 @@ const emitSheetUpdateDebounced = debounce(() => {
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- TAB: INVENTÁRIO -->
+    <div v-if="activeTab === 'inventario'" class="sheet-tab-content">
+      <div class="section-top-row">
+        <div>
+          <h2 class="sub-tab-title">Inventário & Equipamentos</h2>
+          <p class="sub-tab-desc">Armas selecionadas e todos os seus equipamentos, uniformes, escudos, kits e consumíveis.</p>
+        </div>
+        <button
+          type="button"
+          class="btn-use-tech"
+          @click="showQuickInvAdd = !showQuickInvAdd"
+        >
+          {{ showQuickInvAdd ? 'Fechar Catálogo' : '+ Adicionar Item / Equipamento' }}
+        </button>
+      </div>
+
+      <!-- Barra de Capacidade & Grau -->
+      <div class="sv-inv-metrics">
+        <div class="sv-inv-card" :class="overloadState.status">
+          <span class="sv-inv-lbl">Espaços Ocupados</span>
+          <span class="sv-inv-val">{{ usedSpaces }} / {{ carryLimit }}</span>
+          <span class="sv-inv-sub">Limite máximo: {{ carryLimit * 2 }} espaços</span>
+        </div>
+        <div class="sv-inv-card">
+          <span class="sv-inv-lbl">Ganho por Grau ({{ sheet.progression.grade }})</span>
+          <span class="sv-inv-val grade">{{ gradeBudget.resumo }}</span>
+          <span class="sv-inv-sub">Equipamentos gratuitos por missão</span>
+        </div>
+        <div class="sv-inv-card">
+          <span class="sv-inv-lbl">Redução de Dano (RD)</span>
+          <span class="sv-inv-val">{{ sheet.status.damageReduction }}</span>
+          <span class="sv-inv-sub">Inclui escudos e passivas ativas</span>
+        </div>
+      </div>
+
+      <div v-if="overloadState.status !== 'normal'" class="sv-overload-warn">
+        <strong>{{ overloadState.status === 'excedido' ? 'Limite Máximo Excedido!' : 'Sobrecarga Ativa:' }}</strong>
+        Carregando {{ usedSpaces }} de {{ carryLimit }} espaços (-5 Defesa e -4,5m Deslocamento).
+      </div>
+
+      <div v-if="equippedEffects.activeDescriptions.length > 0" class="sv-equip-effects">
+        <span class="sv-ee-lbl">Equipados:</span>
+        <span v-for="(desc, idx) in equippedEffects.activeDescriptions" :key="idx" class="sv-ee-chip">{{ desc }}</span>
+      </div>
+
+      <!-- Painel Rápido para Adicionar Equipamentos / Personalizados -->
+      <div v-if="showQuickInvAdd" class="sv-quick-add-panel">
+        <div class="sv-custom-item-row">
+          <input v-model="quickCustomItem.name" type="text" placeholder="Item personalizado (ex: Pepita de ouro)..." class="sv-input sv-input-wide" />
+          <select v-model="quickCustomItem.category" class="sv-input">
+            <option value="outro">Outro</option>
+            <option value="acessorio">Acessório</option>
+            <option value="uniforme">Uniforme</option>
+            <option value="escudo">Escudo</option>
+            <option value="kit">Kit</option>
+            <option value="farmaco">Fármaco</option>
+            <option value="mistura">Mistura</option>
+            <option value="talisma">Talismã</option>
+            <option value="espiritual">Espiritual</option>
+          </select>
+          <input v-model.number="quickCustomItem.quantity" type="number" min="1" placeholder="Qtd" class="sv-input sv-input-sm" title="Quantidade" />
+          <input v-model.number="quickCustomItem.spaces" type="number" min="0" step="0.5" placeholder="Peso" class="sv-input sv-input-sm" title="Espaços" />
+          <input v-model.number="quickCustomItem.cost" type="number" min="0" placeholder="Preço" class="sv-input sv-input-sm" title="Custo" />
+          <button type="button" class="btn-use-tech" @click="addQuickCustomItem">+ Criar</button>
+        </div>
+
+        <div class="sv-catalog-search-row">
+          <input v-model="quickInvSearch" type="text" placeholder="Buscar no catálogo oficial..." class="sv-input sv-input-wide" />
+          <div class="sv-cat-pills">
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'todos' }" @click="quickInvFilter = 'todos'">Todos</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'uniforme' }" @click="quickInvFilter = 'uniforme'">Uniformes</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'escudo' }" @click="quickInvFilter = 'escudo'">Escudos</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'kit' }" @click="quickInvFilter = 'kit'">Kits</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'acessorio' }" @click="quickInvFilter = 'acessorio'">Acessórios</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'farmaco' }" @click="quickInvFilter = 'farmaco'">Fármacos</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'mistura' }" @click="quickInvFilter = 'mistura'">Misturas</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'talisma' }" @click="quickInvFilter = 'talisma'">Talismãs</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'espiritual' }" @click="quickInvFilter = 'espiritual'">Espirituais</button>
+            <button type="button" class="sv-pill-btn" :class="{ active: quickInvFilter === 'arma' }" @click="quickInvFilter = 'arma'">Armas</button>
+          </div>
+        </div>
+
+        <div class="sv-catalog-grid">
+          <div v-for="entry in quickCatalogEntries" :key="entry.key" class="sv-catalog-card">
+            <div class="sv-cc-top">
+              <div>
+                <div class="sv-cc-name">{{ entry.name }}</div>
+                <div class="sv-cc-meta">{{ INVENTORY_CATEGORY_LABELS[entry.category] }} · {{ entry.spaces }} esp. · Custo {{ entry.cost }}</div>
+              </div>
+              <button type="button" class="sv-cc-add" @click="entry.onAdd()">+</button>
+            </div>
+            <p class="sv-cc-desc">{{ entry.summary }}</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tabela INVENTÁRIO -->
+      <div class="sv-inv-table-wrap">
+        <div class="sv-inv-banner">INVENTÁRIO</div>
+        <table class="sv-inv-table">
+          <thead>
+            <tr>
+              <th>NOME DO ITEM</th>
+              <th class="col-center">QUANT.</th>
+              <th class="col-center">PESO</th>
+              <th class="col-center">PREÇO</th>
+              <th class="col-center">EQUIP.</th>
+              <th class="col-right">AÇÕES</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="physicalWeapons.length === 0 && localInventory.length === 0">
+              <td colspan="6" class="sv-inv-empty">Nenhum item no inventário.</td>
+            </tr>
+
+            <tr v-for="wp in physicalWeapons" :key="`sv-wp-${wp.id}`">
+              <td>
+                <div class="sv-item-head">
+                  <span class="sv-item-name">{{ wp.name }}</span>
+                  <span class="sv-badge arma">Arma</span>
+                </div>
+                <div class="sv-item-sub">{{ wp.damageDice }} ({{ wp.damageType }}) · Crítico {{ wp.critical }}</div>
+              </td>
+              <td class="col-center">
+                <div class="sv-qty-stepper">
+                  <button type="button" class="sv-qty-btn" @click="alterWeaponQuantity(wp, -1)">-</button>
+                  <span>{{ wp.quantity ?? 1 }}</span>
+                  <button type="button" class="sv-qty-btn" @click="alterWeaponQuantity(wp, 1)">+</button>
+                </div>
+              </td>
+              <td class="col-center">{{ getWeaponDefaultSpaces(wp) }}</td>
+              <td class="col-center">{{ getWeaponDefaultCost(wp) }}</td>
+              <td class="col-center">
+                <button
+                  type="button"
+                  class="sv-equip-btn"
+                  :class="{ on: wp.equipped !== false }"
+                  @click="toggleWeaponEquipped(wp)"
+                >
+                  {{ wp.equipped !== false ? 'Sim' : 'Não' }}
+                </button>
+              </td>
+              <td class="col-right">
+                <button type="button" class="sv-del-btn" @click="removeSheetWeapon(wp.id)" title="Remover arma">✕</button>
+              </td>
+            </tr>
+
+            <tr v-for="item in localInventory" :key="`sv-it-${item.id}`">
+              <td>
+                <div class="sv-item-head">
+                  <span class="sv-item-name">{{ item.name }}</span>
+                  <span class="sv-badge" :class="item.category">{{ INVENTORY_CATEGORY_LABELS[item.category] }}</span>
+                </div>
+                <div v-if="item.summary" class="sv-item-sub">{{ item.summary }}</div>
+              </td>
+              <td class="col-center">
+                <div class="sv-qty-stepper">
+                  <button type="button" class="sv-qty-btn" @click="alterItemQuantity(item, -1)">-</button>
+                  <span>{{ item.quantity }}</span>
+                  <button type="button" class="sv-qty-btn" @click="alterItemQuantity(item, 1)">+</button>
+                </div>
+              </td>
+              <td class="col-center">{{ item.spaces }}</td>
+              <td class="col-center">{{ item.cost }}</td>
+              <td class="col-center">
+                <button
+                  v-if="item.category === 'uniforme' || item.category === 'escudo' || item.category === 'acessorio' || item.category === 'outro'"
+                  type="button"
+                  class="sv-equip-btn"
+                  :class="{ on: item.equipped !== false }"
+                  @click="toggleItemEquipped(item)"
+                >
+                  {{ item.equipped !== false ? 'Sim' : 'Não' }}
+                </button>
+                <span v-else class="sv-dash">—</span>
+              </td>
+              <td class="col-right">
+                <button type="button" class="sv-del-btn" @click="removeSheetInventoryItem(item.id)" title="Remover item">✕</button>
+              </td>
+            </tr>
+          </tbody>
+          <tfoot>
+            <tr class="sv-inv-foot">
+              <td class="sv-foot-lbl">Espaços Ocupados</td>
+              <td class="col-center sv-foot-val" :class="{ warn: overloadState.status !== 'normal' }">{{ usedSpaces }}</td>
+              <td colspan="2" class="sv-foot-lbl text-right">Limite de Espaços</td>
+              <td colspan="2" class="col-center sv-foot-val">{{ carryLimit }}</td>
+            </tr>
+          </tfoot>
+        </table>
       </div>
     </div>
 
@@ -2181,4 +3090,791 @@ const emitSheetUpdateDebounced = debounce(() => {
   border-radius: 6px;
 }
 .btn-sheet-edit:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Níveis de Aptidão na Ficha */
+.sheet-aptitudes-section {
+  margin-bottom: 2rem;
+}
+
+.sheet-aptitudes-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.aptitude-hint {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+}
+
+.sheet-aptitudes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 1rem;
+}
+
+.sheet-aptitude-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.sa-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.sa-name {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.sa-badge {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #c084fc;
+  background: rgba(147, 51, 234, 0.14);
+  border: 1px solid rgba(147, 51, 234, 0.35);
+  border-radius: 6px;
+  padding: 0.15rem 0.5rem;
+  white-space: nowrap;
+}
+
+.sa-desc {
+  font-size: 0.76rem;
+  color: var(--color-text-muted);
+  line-height: 1.35;
+}
+
+.sa-pips {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 0.35rem;
+  margin-top: auto;
+}
+
+.sa-pip-btn {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 5px;
+  padding: 0.35rem 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.sa-pip-btn:hover {
+  border-color: #38bdf8;
+  color: var(--color-text-main);
+}
+
+.sa-pip-btn.filled {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.4);
+  color: #7dd3fc;
+}
+
+.sa-pip-btn.active {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+}
+
+/* Talentos na Ficha */
+.sheet-talents-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 1.15rem;
+}
+
+.sheet-talent-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.st-view-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.st-view-name {
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.st-view-cat {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.st-view-cat.geral {
+  background: rgba(56, 189, 248, 0.12);
+  color: #38bdf8;
+}
+
+.st-view-cat.origem {
+  background: rgba(168, 85, 247, 0.15);
+  color: #c084fc;
+}
+
+.st-view-choice {
+  font-size: 0.78rem;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 5px;
+  padding: 0.25rem 0.55rem;
+  align-self: flex-start;
+}
+
+.st-view-summary {
+  font-size: 0.85rem;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+}
+
+/* Inventário na Ficha */
+.sv-inv-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.9rem;
+  margin-bottom: 1.1rem;
+}
+
+.sv-inv-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.sv-inv-card.sobrecarga {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.sv-inv-card.excedido {
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.sv-inv-lbl {
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+}
+
+.sv-inv-val {
+  font-size: 1.2rem;
+  font-weight: 800;
+  color: var(--color-text-main);
+}
+
+.sv-inv-val.grade {
+  font-size: 0.95rem;
+  color: #38bdf8;
+}
+
+.sv-inv-sub {
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.sv-overload-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+  border-radius: 8px;
+  padding: 0.7rem 1rem;
+  font-size: 0.84rem;
+  margin-bottom: 1rem;
+}
+
+.sv-equip-effects {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 1rem;
+}
+
+.sv-ee-lbl {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--color-text-subtle);
+}
+
+.sv-ee-chip {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  border-radius: 4px;
+  padding: 0.15rem 0.45rem;
+}
+
+.sv-quick-add-panel {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.sv-custom-item-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+
+.sv-input {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-main);
+  border-radius: 6px;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.82rem;
+}
+
+.sv-input-wide {
+  flex: 1;
+  min-width: 200px;
+}
+
+.sv-input-sm {
+  width: 75px;
+  text-align: center;
+}
+
+.sv-catalog-search-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-bottom: 0.85rem;
+}
+
+.sv-cat-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.sv-pill-btn {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 5px;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sv-pill-btn.active {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+}
+
+.sv-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 0.65rem;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 0.25rem;
+}
+
+.sv-catalog-card {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.65rem 0.75rem;
+}
+
+.sv-cc-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-bottom: 0.3rem;
+}
+
+.sv-cc-name {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.sv-cc-meta {
+  font-size: 0.7rem;
+  color: var(--color-text-subtle);
+}
+
+.sv-cc-add {
+  background: var(--color-accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 4px;
+  width: 24px;
+  height: 24px;
+  font-weight: 800;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.sv-cc-desc {
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+  line-height: 1.35;
+}
+
+.sv-inv-table-wrap {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  overflow-x: auto;
+  background-color: var(--color-bg-base);
+}
+
+.sv-inv-banner {
+  background: linear-gradient(90deg, rgba(190, 18, 60, 0.38), rgba(88, 28, 135, 0.32));
+  color: #ffffff;
+  font-weight: 800;
+  font-size: 0.92rem;
+  letter-spacing: 0.08em;
+  text-align: center;
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.sv-inv-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.sv-inv-table th,
+.sv-inv-table td {
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+}
+
+.sv-inv-table th {
+  background-color: var(--color-bg-surface);
+  color: var(--color-text-subtle);
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  text-align: left;
+}
+
+.sv-inv-table .col-center {
+  text-align: center;
+}
+
+.sv-inv-table .col-right {
+  text-align: right;
+}
+
+.sv-inv-empty {
+  text-align: center;
+  padding: 1.75rem !important;
+  color: var(--color-text-subtle);
+  font-style: italic;
+}
+
+.sv-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.sv-item-name {
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.sv-item-sub {
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+  margin-top: 0.2rem;
+}
+
+.sv-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.15);
+  color: #cbd5e1;
+}
+
+.sv-badge.arma { background: rgba(225, 29, 72, 0.16); color: #fda4af; }
+.sv-badge.uniforme { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; }
+.sv-badge.escudo { background: rgba(59, 130, 246, 0.16); color: #93c5fd; }
+.sv-badge.kit { background: rgba(245, 158, 11, 0.15); color: #fcd34d; }
+.sv-badge.acessorio { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; }
+.sv-badge.farmaco { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; }
+.sv-badge.mistura { background: rgba(234, 179, 8, 0.15); color: #fde047; }
+.sv-badge.talisma { background: rgba(249, 115, 22, 0.15); color: #fdba74; }
+.sv-badge.espiritual { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; }
+
+.sv-qty-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.sv-qty-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-surface);
+  color: var(--color-text-main);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sv-equip-btn {
+  border-radius: 4px;
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-surface);
+  color: var(--color-text-muted);
+  padding: 0.2rem 0.5rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.sv-equip-btn.on {
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: #6ee7b7;
+}
+
+.sv-del-btn {
+  background: none;
+  border: none;
+  color: var(--color-text-subtle);
+  cursor: pointer;
+  font-size: 0.95rem;
+}
+
+.sv-del-btn:hover {
+  color: #ef4444;
+}
+
+.sv-dash {
+  color: var(--color-text-subtle);
+}
+
+.sv-inv-foot {
+  background: var(--color-bg-surface);
+}
+
+.sv-foot-lbl {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+}
+
+.sv-foot-val {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #38bdf8;
+}
+
+.sv-foot-val.warn {
+  color: #fbbf24;
+}
+
+.text-right {
+  text-align: right;
+}
+
+.sa-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.sa-sigla-chip {
+  font-size: 0.68rem;
+  font-weight: 800;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
+  border-radius: 4px;
+  padding: 0.1rem 0.38rem;
+}
+
+.sv-action-notice {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+  border-radius: 8px;
+  padding: 0.65rem 0.9rem;
+  margin-bottom: 1rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.sv-aptitudes-block {
+  margin-bottom: 1.5rem;
+  padding-bottom: 1.5rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.sv-apt-card {
+  border-color: rgba(147, 51, 234, 0.3);
+}
+
+.sv-apt-cat {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.14rem 0.45rem;
+  border-radius: 4px;
+  margin-left: 0.35rem;
+}
+
+.sv-apt-cat.aura { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+.sv-apt-cat.controle_leitura { background: rgba(168, 85, 247, 0.15); color: #d8b4fe; }
+.sv-apt-cat.dominio { background: rgba(239, 68, 68, 0.15); color: #fca5a5; }
+.sv-apt-cat.barreira { background: rgba(245, 158, 11, 0.15); color: #fcd34d; }
+.sv-apt-cat.energia_reversa { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; }
+.sv-apt-cat.especial { background: rgba(236, 72, 153, 0.15); color: #f9a8d4; }
+
+.sv-apt-choice {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: 5px;
+  padding: 0.18rem 0.5rem;
+  white-space: nowrap;
+}
+
+.sv-apt-metric {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #bae6fd;
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(14, 165, 233, 0.28);
+  border-radius: 5px;
+  padding: 0.3rem 0.6rem;
+  margin-bottom: 0.55rem;
+}
+
+.sv-domain-rules-box {
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.sv-domain-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.85rem;
+}
+
+.sv-domain-rule-card {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.75rem 0.9rem;
+}
+
+.sv-domain-rule-card h4 {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+  margin: 0 0 0.45rem 0;
+}
+
+.sv-domain-rule-card ul {
+  margin: 0 0 0 1rem;
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+}
+
+.sv-exaustao-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  padding: 0.25rem 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.sv-exaustao-row strong {
+  color: #fca5a5;
+}
+
+.sheet-spec-section {
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  padding: 1.15rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+
+.sv-spec-choices-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.85rem;
+}
+
+.sv-spec-choice-chip {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 5px;
+  padding: 0.22rem 0.55rem;
+}
+
+.sv-base-spec-box {
+  margin-bottom: 1rem;
+  padding: 0.85rem;
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+
+.sv-base-spec-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.75rem;
+}
+
+.sv-base-spec-card {
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.7rem 0.85rem;
+}
+
+.sv-base-spec-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+  font-size: 0.85rem;
+  color: var(--color-text-main);
+}
+
+.sv-lvl-pill {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 0.1rem 0.42rem;
+  white-space: nowrap;
+}
+
+.sv-base-spec-desc {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+  margin: 0;
+}
+
+.sv-spec-abilities-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 0.85rem;
+}
+
+.sv-spec-ability-card {
+  background: var(--color-bg-surface);
+  border: 1px solid rgba(168, 85, 247, 0.32);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.sv-spec-ab-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.sv-spec-ab-name {
+  font-weight: 700;
+  font-size: 0.92rem;
+  color: var(--color-text-main);
+}
+
+.sv-spec-ab-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.sv-spec-origin-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.1rem 0.42rem;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+}
+
+.sv-spec-origin-badge.lutador { background: rgba(239, 68, 68, 0.15); color: #fca5a5; }
+.sv-spec-origin-badge.especialista_combate { background: rgba(245, 158, 11, 0.15); color: #fcd34d; }
+.sv-spec-origin-badge.especialista_tecnica { background: rgba(168, 85, 247, 0.15); color: #d8b4fe; }
+.sv-spec-origin-badge.controlador { background: rgba(56, 189, 248, 0.15); color: #7dd3fc; }
+.sv-spec-origin-badge.suporte { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; }
+.sv-spec-origin-badge.restringido { background: rgba(236, 72, 153, 0.15); color: #f9a8d4; }
+
+.sv-spec-empty {
+  font-size: 0.82rem;
+  color: var(--color-text-subtle);
+  margin: 0;
+  font-style: italic;
+}
 </style>

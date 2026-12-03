@@ -8,14 +8,76 @@ import type {
   BindingVow,
   AttributeName,
   Weapon,
-  SavingThrowsMap
+  SavingThrowsMap,
+  AptitudeCategoryKey,
+  AptitudeLevels,
+  AptitudeAbilityCategory,
+  SelectedAptitude,
+  SelectedSpecializationAbility,
+  SpecializationChoices,
+  SpecializationId,
+  SelectedTalent,
+  InventoryItem,
+  InventoryItemCategory
 } from '../types/character';
 import { 
   OFFICIAL_SKILLS, 
   OFFICIAL_ORIGINS, 
   OFFICIAL_SPECIALIZATIONS,
-  STANDARD_WEAPON_PRESETS
+  OFFICIAL_APTITUDES,
+  DEFAULT_APTITUDE_LEVELS
 } from '../types/character';
+import {
+  SPECIALIZATION_BLOCKS,
+  SPECIALIZATION_ABILITY_CHOICES,
+  OFFICIAL_SPECIALIZATION_ABILITIES,
+  evaluateSpecAbilityPrerequisites,
+  type SpecializationAbilityDefinition,
+  type SpecializationBlockInfo
+} from '../data/specializationAbilities';
+import {
+  APTITUDE_SIGLAS,
+  APTITUDE_SIGLA_BY_KEY,
+  APTITUDE_CATEGORY_LABELS,
+  APTITUDE_ACTION_LABELS,
+  APTITUDE_CHOICE_OPTIONS,
+  OFFICIAL_APTITUDE_ABILITIES,
+  DOMAIN_AND_BARRIER_RULES,
+  calculateEarnedAptitudePoints,
+  evaluateAptitudePrerequisites,
+  getAptitudeLiveMetrics,
+  type AptitudeDefinition
+} from '../data/aptitudes';
+import {
+  ALL_WEAPON_CATALOG,
+  UNIFORM_CATALOG,
+  SHIELD_CATALOG,
+  TOOLKIT_CATALOG,
+  SPECIAL_ITEMS_CATALOG,
+  INVENTORY_RULES,
+  GRADE_EQUIPMENT_BUDGET,
+  WEAPON_PROPERTIES_GUIDE,
+  INVENTORY_CATEGORY_LABELS,
+  isPhysicalWeapon,
+  getWeaponDefaultSpaces,
+  getWeaponDefaultCost,
+  calculateCarryLimit,
+  calculateUsedSpaces,
+  getOverloadState,
+  calculateEquippedEffects,
+  type WeaponPreset,
+  type UniformDefinition,
+  type ShieldDefinition,
+  type ToolkitDefinition,
+  type SpecialItemDefinition
+} from '../data/equipment';
+import {
+  OFFICIAL_TALENTS,
+  TALENT_CHOICE_OPTIONS,
+  evaluateTalentPrerequisites,
+  countAdeptoTalents,
+  type TalentDefinition
+} from '../data/talents';
 import { 
   calculateModifier,
   calculateTrainingBonus, 
@@ -39,7 +101,7 @@ const emit = defineEmits<{
   (e: 'cancel'): void;
 }>();
 
-const activeTab = ref<'pessoal' | 'origem' | 'atributos' | 'pericias' | 'armas' | 'tecnicas'>('pessoal');
+const activeTab = ref<'pessoal' | 'origem' | 'habilidades_spec' | 'atributos' | 'pericias' | 'armas' | 'tecnicas' | 'talentos' | 'inventario'>('pessoal');
 
 // Personal Info (#12)
 const name = ref(props.initialData?.personal.name || '');
@@ -133,12 +195,228 @@ const modPre = computed(() => calculateModifier(presenca.value));
 const calculatedTrainingBonus = computed(() => calculateTrainingBonus(level.value));
 const calculatedGrade = computed(() => calculateGrade(level.value));
 
-const effectiveSpecId = computed(() => {
-  return isRestricted.value ? 'restringido' : selectedSpecId.value;
+const effectiveSpecId = computed<SpecializationId>(() => {
+  return (isRestricted.value ? 'restringido' : selectedSpecId.value) as SpecializationId;
 });
 
+// Habilidades de Especialização (Capítulo 4, p. 49–126)
+const selectedSpecializationAbilities = ref<SelectedSpecializationAbility[]>(
+  props.initialData?.specializationAbilities
+    ? JSON.parse(JSON.stringify(props.initialData.specializationAbilities))
+    : []
+);
+
+const specializationChoices = ref<SpecializationChoices>(
+  props.initialData?.specializationChoices
+    ? JSON.parse(JSON.stringify(props.initialData.specializationChoices))
+    : {}
+);
+
+const specAbilitySearch = ref('');
+const specBlockFilter = ref<'todos' | 'ativa' | 'disponiveis'>('todos');
+const collapsedSpecBlocks = ref<Record<string, boolean>>({});
+const expandedBaseSpec = ref<Record<string, boolean>>({});
+const pendingSpecAbilityChoices = ref<Record<string, string>>({});
+
+const activeSpecBlock = computed<SpecializationBlockInfo>(() => {
+  return (
+    SPECIALIZATION_BLOCKS.find(b => b.id === effectiveSpecId.value) ||
+    SPECIALIZATION_BLOCKS[0]
+  );
+});
+
+const orderedSpecializationBlocks = computed<SpecializationBlockInfo[]>(() => {
+  const active = SPECIALIZATION_BLOCKS.find(b => b.id === effectiveSpecId.value);
+  const rest = SPECIALIZATION_BLOCKS.filter(b => b.id !== effectiveSpecId.value);
+  return active ? [active, ...rest] : SPECIALIZATION_BLOCKS;
+});
+
+const specAbilityPrereqContext = computed(() => ({
+  level: Number(level.value),
+  activeSpecId: effectiveSpecId.value,
+  attributes: {
+    forca: Number(forca.value),
+    destreza: Number(destreza.value),
+    constituicao: Number(constituicao.value),
+    inteligencia: Number(inteligencia.value),
+    sabedoria: Number(sabedoria.value),
+    presenca: Number(presenca.value)
+  },
+  skills: skills.value,
+  savingThrows: savingThrows.value,
+  selectedAptitudes: selectedAptitudes.value,
+  selectedAbilities: selectedSpecializationAbilities.value,
+  apogeuChoice: specializationChoices.value.apogeu
+}));
+
+const getSpecAbilityEval = (ability: SpecializationAbilityDefinition) => {
+  return evaluateSpecAbilityPrerequisites(ability, specAbilityPrereqContext.value);
+};
+
+const getSpecAbilityChoiceOptions = (ability: SpecializationAbilityDefinition): string[] => {
+  return SPECIALIZATION_ABILITY_CHOICES[ability.id] || [];
+};
+
+const isSpecAbilityDisabled = (ability: SpecializationAbilityDefinition): boolean => {
+  const choices = getSpecAbilityChoiceOptions(ability);
+  if (!ability.repeatable && choices.length === 0) {
+    return selectedSpecializationAbilities.value.some(a => a.abilityId === ability.id);
+  }
+  if (!ability.repeatable && choices.length > 0) {
+    const chosen = pendingSpecAbilityChoices.value[ability.id] || choices[0];
+    if (ability.id === 'lutador-dedicacao-em-arma') {
+      return selectedSpecializationAbilities.value.some(a => a.abilityId === ability.id);
+    }
+    return selectedSpecializationAbilities.value.some(
+      a => a.abilityId === ability.id && a.selectedOption === chosen
+    );
+  }
+  return false;
+};
+
+const isSpecAbilitySelected = (abilityId: string): boolean => {
+  return selectedSpecializationAbilities.value.some(a => a.abilityId === abilityId);
+};
+
+const addSpecAbility = (ability: SpecializationAbilityDefinition) => {
+  if (isSpecAbilityDisabled(ability)) return;
+  const choices = getSpecAbilityChoiceOptions(ability);
+  const chosen =
+    choices.length > 0
+      ? pendingSpecAbilityChoices.value[ability.id] || choices[0]
+      : undefined;
+
+  selectedSpecializationAbilities.value.push({
+    instanceId: `spec-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+    abilityId: ability.id,
+    name: ability.name,
+    specializationId: ability.specializationId,
+    minLevel: ability.minLevel,
+    description: ability.description,
+    selectedOption: chosen,
+    page: ability.page
+  });
+};
+
+const removeSpecAbility = (instanceId: string) => {
+  selectedSpecializationAbilities.value = selectedSpecializationAbilities.value.filter(
+    a => a.instanceId !== instanceId
+  );
+};
+
+const toggleSpecBlockCollapse = (blockId: string) => {
+  collapsedSpecBlocks.value[blockId] = !collapsedSpecBlocks.value[blockId];
+};
+
+const toggleSpecBaseFeatures = (blockId: string) => {
+  expandedBaseSpec.value[blockId] = !isBaseSpecExpanded(blockId);
+};
+
+const isBaseSpecExpanded = (blockId: string): boolean => {
+  if (expandedBaseSpec.value[blockId] !== undefined) {
+    return expandedBaseSpec.value[blockId];
+  }
+  return blockId === effectiveSpecId.value;
+};
+
+const getVisibleAbilitiesForBlock = (blockId: SpecializationId): SpecializationAbilityDefinition[] => {
+  const q = specAbilitySearch.value.trim().toLowerCase();
+  return OFFICIAL_SPECIALIZATION_ABILITIES.filter(ab => {
+    if (ab.specializationId !== blockId) return false;
+    if (specBlockFilter.value === 'disponiveis' && !getSpecAbilityEval(ab).met) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      ab.name.toLowerCase().includes(q) ||
+      ab.description.toLowerCase().includes(q) ||
+      ab.actionType.toLowerCase().includes(q) ||
+      (ab.costLabel && ab.costLabel.toLowerCase().includes(q)) ||
+      (ab.prerequisitesText && ab.prerequisitesText.toLowerCase().includes(q))
+    );
+  });
+};
+
+const getFilteredBlocks = computed<SpecializationBlockInfo[]>(() => {
+  if (specBlockFilter.value === 'ativa') {
+    return [activeSpecBlock.value];
+  }
+  const q = specAbilitySearch.value.trim();
+  return orderedSpecializationBlocks.value.filter(block => {
+    if (!q && specBlockFilter.value === 'todos') return true;
+    if (block.blockTitle.toLowerCase().includes(q.toLowerCase())) return true;
+    return getVisibleAbilitiesForBlock(block.id).length > 0;
+  });
+});
+
+const groupBlockAbilitiesByLevel = (blockId: SpecializationId) => {
+  const list = getVisibleAbilitiesForBlock(blockId);
+  const levels = Array.from(new Set(list.map(a => a.minLevel))).sort((a, b) => a - b);
+  return levels.map(lvl => ({
+    level: lvl,
+    abilities: list.filter(a => a.minLevel === lvl)
+  }));
+};
+
+const getSelectedCountInBlock = (blockId: SpecializationId): number => {
+  return selectedSpecializationAbilities.value.filter(a => a.specializationId === blockId).length;
+};
+
+const toggleSpecSubChoice = (
+  field: 'maneuvers' | 'combatStyles' | 'postures' | 'controllerImprovements' | 'advancedSupports' | 'heavenlyGifts',
+  itemName: string
+) => {
+  const current = specializationChoices.value[field] ? [...specializationChoices.value[field]!] : [];
+  const idx = current.indexOf(itemName);
+  if (idx >= 0) current.splice(idx, 1);
+  else current.push(itemName);
+  specializationChoices.value = {
+    ...specializationChoices.value,
+    [field]: current
+  };
+};
+
+const isSpecSubChoiceSelected = (
+  field: 'maneuvers' | 'combatStyles' | 'postures' | 'controllerImprovements' | 'advancedSupports' | 'heavenlyGifts',
+  itemName: string
+): boolean => {
+  return (specializationChoices.value[field] || []).includes(itemName);
+};
+
+const getSpecChoiceGroupField = (
+  blockId: SpecializationId,
+  groupTitle: string
+): 'maneuvers' | 'combatStyles' | 'postures' | 'controllerImprovements' | 'advancedSupports' | 'heavenlyGifts' | null => {
+  const t = groupTitle.toLowerCase();
+  if (blockId === 'lutador' && t.includes('manobra')) return 'maneuvers';
+  if (blockId === 'especialista_combate' && t.includes('postura')) return 'postures';
+  if (blockId === 'controlador' && t.includes('melhoria')) return 'controllerImprovements';
+  if (blockId === 'suporte' && t.includes('apoio')) return 'advancedSupports';
+  if (blockId === 'restringido' && t.includes('dádiva')) return 'heavenlyGifts';
+  return null;
+};
+
+const getBaseFeatureChoiceField = (
+  blockId: SpecializationId,
+  featureName: string
+): 'maneuvers' | 'combatStyles' | null => {
+  const n = featureName.toLowerCase();
+  if (blockId === 'lutador' && n.includes('empolgação')) return 'maneuvers';
+  if (blockId === 'especialista_combate' && n.includes('repertório')) return 'combatStyles';
+  return null;
+};
+
+const ATTR_LABEL_MAP: Record<AttributeName, string> = {
+  forca: 'Força (FOR)',
+  destreza: 'Destreza (DES)',
+  constituicao: 'Constituição (CON)',
+  inteligencia: 'Inteligência (INT)',
+  sabedoria: 'Sabedoria (SAB)',
+  presenca: 'Presença (PRE)'
+};
+
 const vitals = computed(() => {
-  return calculateVitals(
+  const base = calculateVitals(
     level.value,
     effectiveSpecId.value,
     forca.value,
@@ -149,6 +427,32 @@ const vitals = computed(() => {
     presenca.value,
     isRestricted.value
   );
+  const hasRobustez = talents.value.some(t => t.talentId === 'robustez-aprimorada');
+  const hasMobilidade = talents.value.some(t => t.talentId === 'tecnicas-de-mobilidade');
+  const hasReacaoRapida = talents.value.some(t => t.talentId === 'tecnicas-de-reacao-rapida');
+  const hasAuraMacica = !isRestricted.value && selectedAptitudes.value.some(a => a.aptitudeId === 'aura-macica');
+  const hasRaioNegro = !isRestricted.value && selectedAptitudes.value.some(a => a.aptitudeId === 'raio-negro');
+  const auraMacicaBonus = hasAuraMacica ? (Number(aptitudes.value.aura) || 0) : 0;
+  const raioNegroPeBonus = hasRaioNegro ? Number(level.value) : 0;
+  const equipBonus = equippedEffects.value;
+  const overload = overloadState.value;
+
+  const totalMaxHp = base.maxHp + (hasRobustez ? Number(level.value) : 0) + equipBonus.maxHpBonus;
+  const totalMaxPe = Math.max(0, base.maxPe + raioNegroPeBonus);
+  const totalDefense = Math.max(0, base.defense + equipBonus.defenseBonus + overload.defensePenalty + auraMacicaBonus);
+  const totalMovement = Math.max(0, base.movement + (hasMobilidade ? 3 : 0) + overload.movementPenalty);
+  const totalRd = Math.max(0, base.damageReduction + equipBonus.rdBonus);
+
+  return {
+    ...base,
+    maxHp: totalMaxHp,
+    maxPe: totalMaxPe,
+    soulIntegrity: totalMaxHp,
+    defense: totalDefense,
+    movement: totalMovement,
+    damageReduction: totalRd,
+    initiative: base.initiative + (hasReacaoRapida ? 5 : 0)
+  };
 });
 
 // Skills (#17 & p. 284)
@@ -256,6 +560,232 @@ const removeVow = (id: string) => {
   bindingVows.value = bindingVows.value.filter(v => v.id !== id);
 };
 
+// Níveis de Aptidão Amaldiçoada (0 a 5)
+const aptitudes = ref<AptitudeLevels>({
+  ...DEFAULT_APTITUDE_LEVELS,
+  ...(props.initialData?.aptitudes || {})
+});
+
+const setAptitudeLevel = (key: AptitudeCategoryKey, lvl: number) => {
+  const clamped = Math.max(0, Math.min(5, Math.floor(lvl)));
+  aptitudes.value[key] = clamped;
+};
+
+const totalAptitudeLevels = computed(() =>
+  Object.values(aptitudes.value).reduce((sum, val) => sum + (Number(val) || 0), 0)
+);
+
+// Aptidões Amaldiçoadas Adquiridas (67 aptidões oficiais)
+const selectedAptitudes = ref<SelectedAptitude[]>(
+  props.initialData?.selectedAptitudes
+    ? JSON.parse(JSON.stringify(props.initialData.selectedAptitudes))
+    : []
+);
+
+const aptitudeSearch = ref('');
+const aptitudeCategoryFilter = ref<'todos' | AptitudeAbilityCategory | 'disponiveis'>('todos');
+const pendingAptitudeChoices = ref<Record<string, string>>({});
+const showDomainRules = ref(false);
+
+const earnedAptitudePoints = computed(() =>
+  calculateEarnedAptitudePoints(level.value, talents.value)
+);
+
+const aptitudePrereqContext = computed(() => ({
+  level: Number(level.value),
+  isRestricted: isRestricted.value,
+  aptitudes: aptitudes.value,
+  attributes: {
+    forca: Number(forca.value),
+    destreza: Number(destreza.value),
+    constituicao: Number(constituicao.value),
+    inteligencia: Number(inteligencia.value),
+    sabedoria: Number(sabedoria.value),
+    presenca: Number(presenca.value)
+  },
+  skills: skills.value,
+  savingThrows: savingThrows.value,
+  selectedAptitudes: selectedAptitudes.value
+}));
+
+const aptitudeLiveContext = computed(() => {
+  const specObj = OFFICIAL_SPECIALIZATIONS.find(s => s.id === selectedSpecId.value);
+  return {
+    level: Number(level.value),
+    trainingBonus: calculatedTrainingBonus.value,
+    aptitudes: aptitudes.value,
+    attributes: {
+      forca: Number(forca.value),
+      destreza: Number(destreza.value),
+      constituicao: Number(constituicao.value),
+      inteligencia: Number(inteligencia.value),
+      sabedoria: Number(sabedoria.value),
+      presenca: Number(presenca.value)
+    },
+    selectedAptitudes: selectedAptitudes.value,
+    specialization: isRestricted.value ? 'Restringido' : specObj?.name
+  };
+});
+
+const getAptitudeChoiceOptions = (apt: AptitudeDefinition): string[] => {
+  return APTITUDE_CHOICE_OPTIONS[apt.id] || [];
+};
+
+const getAptitudeEval = (apt: AptitudeDefinition) => {
+  return evaluateAptitudePrerequisites(apt, aptitudePrereqContext.value);
+};
+
+const getLiveMetric = (aptitudeId: string): string | null => {
+  return getAptitudeLiveMetrics(aptitudeId, aptitudeLiveContext.value);
+};
+
+const hasSelectedAptitude = (aptitudeId: string): boolean => {
+  return selectedAptitudes.value.some(a => a.aptitudeId === aptitudeId);
+};
+
+const addAptitude = (apt: AptitudeDefinition) => {
+  if (isRestricted.value || hasSelectedAptitude(apt.id)) return;
+  const choices = getAptitudeChoiceOptions(apt);
+  const chosen = choices.length > 0 ? (pendingAptitudeChoices.value[apt.id] || choices[0]) : undefined;
+
+  selectedAptitudes.value.push({
+    instanceId: `apt-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    aptitudeId: apt.id,
+    name: apt.nome,
+    category: apt.categoria,
+    summary: apt.resumo,
+    selectedOption: chosen
+  });
+};
+
+const removeAptitude = (instanceId: string) => {
+  selectedAptitudes.value = selectedAptitudes.value.filter(a => a.instanceId !== instanceId);
+};
+
+const filteredAptitudes = computed(() => {
+  const q = aptitudeSearch.value.trim().toLowerCase();
+  return OFFICIAL_APTITUDE_ABILITIES.filter(apt => {
+    if (aptitudeCategoryFilter.value === 'disponiveis') {
+      if (!getAptitudeEval(apt).met) return false;
+    } else if (aptitudeCategoryFilter.value !== 'todos' && apt.categoria !== aptitudeCategoryFilter.value) {
+      return false;
+    }
+
+    if (!q) return true;
+    return (
+      apt.nome.toLowerCase().includes(q) ||
+      apt.resumo.toLowerCase().includes(q) ||
+      APTITUDE_CATEGORY_LABELS[apt.categoria].toLowerCase().includes(q)
+    );
+  });
+});
+
+const passiveAptitudeSummary = computed(() => {
+  if (isRestricted.value) return [];
+  const chips: string[] = [];
+  const AU = Number(aptitudes.value.aura) || 0;
+  if (hasSelectedAptitude('aura-macica') && AU > 0) {
+    chips.push(`Aura Maciça: +${AU} Defesa`);
+  }
+  if (hasSelectedAptitude('aura-reforcada') && AU > 0) {
+    chips.push(`Aura Reforçada: RD Física ${2 * AU}`);
+  }
+  if (hasSelectedAptitude('aura-controlada') && Math.floor(AU / 2) > 0) {
+    chips.push(`Aura Controlada: +${Math.floor(AU / 2)} Furtividade`);
+  }
+  if (hasSelectedAptitude('raio-negro')) {
+    chips.push(`Raio Negro: +${Number(level.value)} PE Máx`);
+  }
+  return chips;
+});
+
+// Talentos (Livro Básico v1.1b)
+const talents = ref<SelectedTalent[]>(
+  props.initialData?.talents
+    ? JSON.parse(JSON.stringify(props.initialData.talents))
+    : []
+);
+
+const talentSearch = ref('');
+const talentCategoryFilter = ref<'todos' | 'geral' | 'origem' | 'disponiveis'>('todos');
+const pendingTalentChoices = ref<Record<string, string>>({});
+
+const adeptoCount = computed(() => countAdeptoTalents(talents.value));
+
+const talentContext = computed(() => {
+  const originObj = OFFICIAL_ORIGINS.find(o => o.id === selectedOriginId.value) || OFFICIAL_ORIGINS[0];
+  return {
+    level: Number(level.value),
+    originName: originObj.name,
+    isRestricted: isRestricted.value,
+    attributes: {
+      forca: Number(forca.value),
+      destreza: Number(destreza.value),
+      constituicao: Number(constituicao.value),
+      inteligencia: Number(inteligencia.value),
+      sabedoria: Number(sabedoria.value),
+      presenca: Number(presenca.value)
+    },
+    skills: skills.value,
+    savingThrows: savingThrows.value,
+    techniquesCount: techniques.value.length,
+    selectedTalents: talents.value
+  };
+});
+
+const getTalentChoiceOptions = (talent: TalentDefinition): string[] => {
+  return talent.opcoes || TALENT_CHOICE_OPTIONS[talent.id] || [];
+};
+
+const getTalentEval = (talent: TalentDefinition) => {
+  return evaluateTalentPrerequisites(talent, talentContext.value);
+};
+
+const isTalentBlockedByRepeatRule = (talent: TalentDefinition): boolean => {
+  if (!talent.repetivel?.permitido) {
+    return talents.value.some(t => t.talentId === talent.id);
+  }
+  const choices = getTalentChoiceOptions(talent);
+  const chosen = pendingTalentChoices.value[talent.id] || choices[0];
+  if (!chosen) return false;
+  return talents.value.some(t => t.talentId === talent.id && t.selectedOption === chosen);
+};
+
+const addTalent = (talent: TalentDefinition) => {
+  if (isTalentBlockedByRepeatRule(talent)) return;
+  const choices = getTalentChoiceOptions(talent);
+  const chosen = choices.length > 0 ? (pendingTalentChoices.value[talent.id] || choices[0]) : undefined;
+
+  talents.value.push({
+    instanceId: `tal-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    talentId: talent.id,
+    name: talent.nome,
+    category: talent.categoria,
+    summary: talent.resumo,
+    selectedOption: chosen
+  });
+};
+
+const removeTalent = (instanceId: string) => {
+  talents.value = talents.value.filter(t => t.instanceId !== instanceId);
+};
+
+const filteredTalents = computed(() => {
+  const q = talentSearch.value.trim().toLowerCase();
+  return OFFICIAL_TALENTS.filter(talent => {
+    if (talentCategoryFilter.value === 'geral' && talent.categoria !== 'geral') return false;
+    if (talentCategoryFilter.value === 'origem' && talent.categoria !== 'origem') return false;
+    if (talentCategoryFilter.value === 'disponiveis' && !getTalentEval(talent).met) return false;
+
+    if (!q) return true;
+    return (
+      talent.nome.toLowerCase().includes(q) ||
+      talent.resumo.toLowerCase().includes(q) ||
+      (talent.prerequisitos.origem && talent.prerequisitos.origem.toLowerCase().includes(q))
+    );
+  });
+});
+
 // Attribute helper
 const getAttributeScore = (attr: AttributeName): number => {
   switch (attr) {
@@ -269,9 +799,17 @@ const getAttributeScore = (attr: AttributeName): number => {
   }
 };
 
-const getSkillTotal = (attr: AttributeName, training: SkillTraining, otherBonus: number = 0) => {
+const getSkillTotal = (attr: AttributeName, training: SkillTraining, otherBonus: number = 0, skillName?: string) => {
   const score = getAttributeScore(attr);
-  return calculateSkillBonus(score, training, calculatedTrainingBonus.value, otherBonus);
+  let extra = otherBonus;
+  if (
+    skillName === 'Furtividade' &&
+    !isRestricted.value &&
+    selectedAptitudes.value.some(a => a.aptitudeId === 'aura-controlada')
+  ) {
+    extra += Math.floor((Number(aptitudes.value.aura) || 0) / 2);
+  }
+  return calculateSkillBonus(score, training, calculatedTrainingBonus.value, extra);
 };
 
 // Testes de Resistência (Salvaguardas)
@@ -292,15 +830,21 @@ const getSavingThrowTotal = (attr: AttributeName) => {
   return calculateSavingThrowBonus(score, cfg.trained, calculatedTrainingBonus.value, cfg.otherBonus);
 };
 
-// CD de Resistência de Técnicas e Habilidades: 8 + BT + Modificador Chave
+// CD de Resistência de Técnicas e Habilidades: 8 + BT + Modificador Chave + Bônus de Equipamento
 const spellSaveDC = computed(() => {
   let keyAttrScore = inteligencia.value;
-  if (effectiveSpecId.value === 'suporte') keyAttrScore = sabedoria.value;
-  else if (effectiveSpecId.value === 'controlador') keyAttrScore = Math.max(inteligencia.value, presenca.value);
-  else if (isRestricted.value || effectiveSpecId.value === 'lutador' || effectiveSpecId.value === 'combate') {
+  if (specializationChoices.value.keyAttribute) {
+    keyAttrScore = getAttributeScore(specializationChoices.value.keyAttribute);
+  } else if (effectiveSpecId.value === 'suporte') {
+    keyAttrScore = Math.max(sabedoria.value, presenca.value);
+  } else if (effectiveSpecId.value === 'controlador') {
+    keyAttrScore = Math.max(inteligencia.value, presenca.value);
+  } else if (effectiveSpecId.value === 'especialista_combate') {
+    keyAttrScore = Math.max(forca.value, destreza.value, sabedoria.value);
+  } else if (isRestricted.value || effectiveSpecId.value === 'lutador') {
     keyAttrScore = Math.max(forca.value, destreza.value);
   }
-  return calculateSaveDC(keyAttrScore, calculatedTrainingBonus.value);
+  return calculateSaveDC(keyAttrScore, calculatedTrainingBonus.value, equippedEffects.value.cdBonus);
 });
 
 // Armas & Teste de Armas
@@ -310,6 +854,7 @@ const weapons = ref<Weapon[]>(
     : [
         {
           id: `wp-${Date.now()}-1`,
+          catalogId: 'ataque-desarmado',
           name: 'Ataque Desarmado',
           category: 'Desarmado',
           attackAttribute: 'forca',
@@ -320,14 +865,41 @@ const weapons = ref<Weapon[]>(
           critical: '20/x2',
           range: 'Corpo a corpo (1,5m)',
           properties: 'Leve',
-          description: 'Golpes desarmados infundidos com energia amaldiçoada.'
+          description: 'Golpes desarmados infundidos com energia amaldiçoada.',
+          spaces: 0,
+          cost: 0,
+          quantity: 1,
+          equipped: true
         }
       ]
 );
 
+const weaponSearch = ref('');
+const weaponFilter = ref<'todos' | 'simples' | 'complexa' | 'corpo_a_corpo' | 'distancia' | 'arremesso' | 'amaldiçoada'>('todos');
+
+const filteredWeaponCatalog = computed(() => {
+  const q = weaponSearch.value.trim().toLowerCase();
+  return ALL_WEAPON_CATALOG.filter((preset) => {
+    if (weaponFilter.value === 'simples' && preset.tier !== 'simples') return false;
+    if (weaponFilter.value === 'complexa' && preset.tier !== 'complexa') return false;
+    if (weaponFilter.value === 'amaldiçoada' && preset.tier !== 'amaldiçoada') return false;
+    if (weaponFilter.value === 'corpo_a_corpo' && preset.weaponKind !== 'corpo_a_corpo') return false;
+    if (weaponFilter.value === 'distancia' && preset.weaponKind !== 'distancia') return false;
+    if (weaponFilter.value === 'arremesso' && preset.weaponKind !== 'arremesso') return false;
+
+    if (!q) return true;
+    return (
+      preset.name.toLowerCase().includes(q) ||
+      preset.category.toLowerCase().includes(q) ||
+      (preset.properties && preset.properties.toLowerCase().includes(q)) ||
+      (preset.group && preset.group.toLowerCase().includes(q))
+    );
+  });
+});
+
 const newWeapon = ref<Partial<Weapon>>({
   name: '',
-  category: 'Marcial',
+  category: 'Simples',
   attackAttribute: 'forca',
   isTrained: true,
   attackOtherBonus: 0,
@@ -338,7 +910,11 @@ const newWeapon = ref<Partial<Weapon>>({
   critical: '20/x2',
   range: 'Corpo a corpo (1,5m)',
   properties: '',
-  description: ''
+  description: '',
+  spaces: 1,
+  cost: 1,
+  quantity: 1,
+  equipped: true
 });
 const showAddWeaponForm = ref(false);
 
@@ -358,11 +934,15 @@ const handleAddWeapon = () => {
     critical: newWeapon.value.critical?.trim() || '20/x2',
     range: newWeapon.value.range?.trim() || 'Corpo a corpo',
     properties: newWeapon.value.properties?.trim() || '',
-    description: newWeapon.value.description?.trim() || ''
+    description: newWeapon.value.description?.trim() || '',
+    spaces: Math.max(0, Number(newWeapon.value.spaces ?? 1)),
+    cost: Math.max(0, Number(newWeapon.value.cost ?? 1)),
+    quantity: Math.max(1, Number(newWeapon.value.quantity ?? 1)),
+    equipped: newWeapon.value.equipped ?? true
   });
   newWeapon.value = {
     name: '',
-    category: 'Marcial',
+    category: 'Simples',
     attackAttribute: 'forca',
     isTrained: true,
     attackOtherBonus: 0,
@@ -373,21 +953,252 @@ const handleAddWeapon = () => {
     critical: '20/x2',
     range: 'Corpo a corpo (1,5m)',
     properties: '',
-    description: ''
+    description: '',
+    spaces: 1,
+    cost: 1,
+    quantity: 1,
+    equipped: true
   };
   showAddWeaponForm.value = false;
 };
 
-const addWeaponPreset = (preset: Omit<Weapon, 'id'>) => {
+const addWeaponPreset = (preset: WeaponPreset | Omit<Weapon, 'id'>) => {
+  const { weaponKind: _wk, tier: _t, ...weaponFields } = preset as WeaponPreset;
   weapons.value.push({
     id: `wp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    ...JSON.parse(JSON.stringify(preset))
+    ...JSON.parse(JSON.stringify(weaponFields)),
+    quantity: weaponFields.quantity ?? 1,
+    equipped: weaponFields.equipped ?? true
   });
 };
 
 const removeWeapon = (id: string) => {
   weapons.value = weapons.value.filter(w => w.id !== id);
 };
+
+// Inventário & Equipamentos (Livro Básico v1.1b)
+const inventory = ref<InventoryItem[]>(
+  props.initialData?.inventory
+    ? JSON.parse(JSON.stringify(props.initialData.inventory))
+    : []
+);
+const inventoryCapacityBonus = ref<number>(props.initialData?.inventoryCapacityBonus ?? 0);
+
+const inventorySearch = ref('');
+const inventoryCatalogFilter = ref<'todos' | 'uniforme' | 'escudo' | 'kit' | 'acessorio' | 'farmaco' | 'mistura' | 'talisma' | 'espiritual' | 'arma'>('todos');
+const showCustomItemForm = ref(false);
+const showPropertiesGuide = ref(false);
+
+const newCustomItem = ref<{
+  name: string;
+  category: InventoryItemCategory;
+  quantity: number;
+  spaces: number;
+  cost: number;
+  summary: string;
+}>({
+  name: '',
+  category: 'outro',
+  quantity: 1,
+  spaces: 1,
+  cost: 0,
+  summary: ''
+});
+
+const physicalWeapons = computed(() => weapons.value.filter(isPhysicalWeapon));
+const usedSpaces = computed(() => calculateUsedSpaces(weapons.value, inventory.value));
+const carryLimit = computed(() => calculateCarryLimit(forca.value, inventoryCapacityBonus.value));
+const overloadState = computed(() => getOverloadState(usedSpaces.value, carryLimit.value));
+const equippedEffects = computed(() => calculateEquippedEffects(inventory.value));
+const currentGradeBudget = computed(() => GRADE_EQUIPMENT_BUDGET[calculatedGrade.value] || GRADE_EQUIPMENT_BUDGET['Quarto Grau']);
+const totalInventoryCount = computed(() => physicalWeapons.value.length + inventory.value.length);
+
+const addUniformToInventory = (u: UniformDefinition) => {
+  inventory.value.push({
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    catalogId: u.id,
+    name: u.nome,
+    category: 'uniforme',
+    quantity: 1,
+    spaces: u.espacos,
+    cost: u.custo,
+    equipped: true,
+    summary: u.resumo,
+    defenseBonus: u.bonusDefesa,
+    dexPenalty: u.penalidade
+  });
+};
+
+const addShieldToInventory = (s: ShieldDefinition) => {
+  inventory.value.push({
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    catalogId: s.id,
+    name: s.nome,
+    category: 'escudo',
+    quantity: 1,
+    spaces: s.espacos,
+    cost: s.custo,
+    equipped: true,
+    summary: `${s.resumo} (Dano ${s.dano})`,
+    rdBonus: s.rd,
+    dexPenalty: s.penalidade
+  });
+};
+
+const addToolkitToInventory = (k: ToolkitDefinition) => {
+  inventory.value.push({
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    catalogId: k.id,
+    name: k.nome,
+    category: 'kit',
+    quantity: 1,
+    spaces: k.espacos,
+    cost: k.custo,
+    equipped: false,
+    summary: `Cria: ${k.cria.join(', ')}. ${k.limites}`
+  });
+};
+
+const addSpecialItemToInventory = (item: SpecialItemDefinition) => {
+  const existing = inventory.value.find(
+    (entry) => entry.catalogId === item.id && item.categoria !== 'acessorio'
+  );
+  if (existing) {
+    existing.quantity = (Number(existing.quantity) || 1) + 1;
+    return;
+  }
+  inventory.value.push({
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    catalogId: item.id,
+    name: item.nome,
+    category: item.categoria,
+    quantity: 1,
+    spaces: item.espacos,
+    cost: item.custo,
+    equipped: item.categoria === 'acessorio',
+    summary: item.efeito,
+    maxHpBonus: item.maxHpBonus,
+    cdBonus: item.cdBonus
+  });
+};
+
+const handleAddCustomItem = () => {
+  if (!newCustomItem.value.name.trim()) return;
+  inventory.value.push({
+    id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+    name: newCustomItem.value.name.trim(),
+    category: newCustomItem.value.category,
+    quantity: Math.max(1, Number(newCustomItem.value.quantity) || 1),
+    spaces: Math.max(0, Number(newCustomItem.value.spaces) || 0),
+    cost: Math.max(0, Number(newCustomItem.value.cost) || 0),
+    equipped: newCustomItem.value.category === 'acessorio' || newCustomItem.value.category === 'uniforme' || newCustomItem.value.category === 'escudo',
+    summary: newCustomItem.value.summary.trim()
+  });
+  newCustomItem.value = {
+    name: '',
+    category: 'outro',
+    quantity: 1,
+    spaces: 1,
+    cost: 0,
+    summary: ''
+  };
+  showCustomItemForm.value = false;
+};
+
+const removeInventoryItem = (id: string) => {
+  inventory.value = inventory.value.filter(i => i.id !== id);
+};
+
+interface CatalogEntry {
+  key: string;
+  name: string;
+  category: InventoryItemCategory | 'arma';
+  spaces: number;
+  cost: number;
+  summary: string;
+  onAdd: () => void;
+}
+
+const filteredInventoryCatalog = computed<CatalogEntry[]>(() => {
+  const q = inventorySearch.value.trim().toLowerCase();
+  const list: CatalogEntry[] = [];
+
+  const filterCat = inventoryCatalogFilter.value;
+
+  if (filterCat === 'todos' || filterCat === 'uniforme') {
+    for (const u of UNIFORM_CATALOG) {
+      list.push({
+        key: `u-${u.id}`,
+        name: u.nome,
+        category: 'uniforme',
+        spaces: u.espacos,
+        cost: u.custo,
+        summary: u.resumo,
+        onAdd: () => addUniformToInventory(u)
+      });
+    }
+  }
+  if (filterCat === 'todos' || filterCat === 'escudo') {
+    for (const s of SHIELD_CATALOG) {
+      list.push({
+        key: `s-${s.id}`,
+        name: s.nome,
+        category: 'escudo',
+        spaces: s.espacos,
+        cost: s.custo,
+        summary: s.resumo,
+        onAdd: () => addShieldToInventory(s)
+      });
+    }
+  }
+  if (filterCat === 'todos' || filterCat === 'kit') {
+    for (const k of TOOLKIT_CATALOG) {
+      list.push({
+        key: `k-${k.id}`,
+        name: k.nome,
+        category: 'kit',
+        spaces: k.espacos,
+        cost: k.custo,
+        summary: `Cria: ${k.cria.join(', ')}. ${k.limites}`,
+        onAdd: () => addToolkitToInventory(k)
+      });
+    }
+  }
+  for (const item of SPECIAL_ITEMS_CATALOG) {
+    if (filterCat === 'todos' || filterCat === item.categoria) {
+      list.push({
+        key: `sp-${item.id}`,
+        name: item.nome,
+        category: item.categoria,
+        spaces: item.espacos,
+        cost: item.custo,
+        summary: item.efeito,
+        onAdd: () => addSpecialItemToInventory(item)
+      });
+    }
+  }
+  if (filterCat === 'arma') {
+    for (const w of ALL_WEAPON_CATALOG.filter(wp => wp.tier !== 'desarmado')) {
+      list.push({
+        key: `w-${w.catalogId}`,
+        name: w.name,
+        category: 'arma',
+        spaces: w.spaces,
+        cost: w.cost,
+        summary: `${w.damageDice} (${w.damageType}) · Crítico ${w.critical} · ${w.range}${w.properties ? ` · ${w.properties}` : ''}`,
+        onAdd: () => addWeaponPreset(w)
+      });
+    }
+  }
+
+  if (!q) return list;
+  return list.filter(
+    (entry) =>
+      entry.name.toLowerCase().includes(q) ||
+      entry.summary.toLowerCase().includes(q) ||
+      INVENTORY_CATEGORY_LABELS[entry.category].toLowerCase().includes(q)
+  );
+});
 
 // Save Sheet
 const handleSave = () => {
@@ -402,12 +1213,13 @@ const handleSave = () => {
     ? OFFICIAL_SPECIALIZATIONS.find(s => s.id === 'restringido')
     : (OFFICIAL_SPECIALIZATIONS.find(s => s.id === selectedSpecId.value) || OFFICIAL_SPECIALIZATIONS[0]);
 
-  // Percepção total para Atenção (p. 18)
+  // Percepção total para Atenção (p. 18) + bônus de Atenção Infalível (+5)
   const percepcaoSkill = skills.value.find((s: Skill) => s.name === 'Percepção');
   const percepcaoBonus = percepcaoSkill 
     ? getSkillTotal('sabedoria', percepcaoSkill.training, percepcaoSkill.otherBonus || 0) 
     : modSab.value;
-  const attention = 10 + percepcaoBonus;
+  const hasAtencaoInfalivel = talents.value.some(t => t.talentId === 'atencao-infalivel');
+  const attention = 10 + percepcaoBonus + (hasAtencaoInfalivel ? 5 : 0);
 
   const sheet: CharacterSheet = {
     id: props.initialData?.id || `char-${Date.now()}`,
@@ -463,8 +1275,21 @@ const handleSave = () => {
     skills: skills.value,
     techniques: isRestricted.value ? [] : techniques.value,
     bindingVows: bindingVows.value,
+    aptitudes: isRestricted.value ? { ...DEFAULT_APTITUDE_LEVELS } : { ...aptitudes.value },
+    selectedAptitudes: isRestricted.value ? [] : selectedAptitudes.value,
+    specializationAbilities: selectedSpecializationAbilities.value,
+    specializationChoices: specializationChoices.value,
+    talents: talents.value,
     savingThrows: savingThrows.value,
-    weapons: weapons.value
+    weapons: weapons.value.map((w) => ({
+      ...w,
+      spaces: getWeaponDefaultSpaces(w),
+      cost: getWeaponDefaultCost(w),
+      quantity: Math.max(1, Number(w.quantity ?? 1)),
+      equipped: w.equipped ?? true
+    })),
+    inventory: inventory.value,
+    inventoryCapacityBonus: Number(inventoryCapacityBonus.value) || 0
   };
 
   emit('save', sheet);
@@ -517,10 +1342,18 @@ const handleSave = () => {
       <button 
         type="button" 
         class="tab-btn" 
+        :class="{ active: activeTab === 'habilidades_spec' }"
+        @click="activeTab = 'habilidades_spec'"
+      >
+        3. Habilidades de Especialização ({{ selectedSpecializationAbilities.length }})
+      </button>
+      <button 
+        type="button" 
+        class="tab-btn" 
         :class="{ active: activeTab === 'atributos' }"
         @click="activeTab = 'atributos'"
       >
-        3. Atributos & Resistências
+        4. Atributos & Resistências
       </button>
       <button 
         type="button" 
@@ -528,7 +1361,7 @@ const handleSave = () => {
         :class="{ active: activeTab === 'pericias' }"
         @click="activeTab = 'pericias'"
       >
-        4. Perícias
+        5. Perícias
       </button>
       <button 
         type="button" 
@@ -536,7 +1369,7 @@ const handleSave = () => {
         :class="{ active: activeTab === 'armas' }"
         @click="activeTab = 'armas'"
       >
-        5. Armas & Ataques ({{ weapons.length }})
+        6. Armas & Ataques ({{ weapons.length }})
       </button>
       <button 
         type="button" 
@@ -544,7 +1377,23 @@ const handleSave = () => {
         :class="{ active: activeTab === 'tecnicas' }"
         @click="activeTab = 'tecnicas'"
       >
-        6. Técnicas & Votos
+        7. Aptidões ({{ isRestricted ? 0 : selectedAptitudes.length }}), Técnicas & Votos
+      </button>
+      <button 
+        type="button" 
+        class="tab-btn" 
+        :class="{ active: activeTab === 'talentos' }"
+        @click="activeTab = 'talentos'"
+      >
+        8. Talentos ({{ talents.length }})
+      </button>
+      <button 
+        type="button" 
+        class="tab-btn" 
+        :class="{ active: activeTab === 'inventario' }"
+        @click="activeTab = 'inventario'"
+      >
+        9. Inventário ({{ totalInventoryCount }})
       </button>
     </div>
 
@@ -753,11 +1602,412 @@ const handleSave = () => {
 
       <div class="tab-nav-row">
         <button type="button" class="btn-prev" @click="activeTab = 'pessoal'">← Aspectos Pessoais</button>
-        <button type="button" class="btn-next" @click="activeTab = 'atributos'">Próximo: Atributos & Status →</button>
+        <button type="button" class="btn-next" @click="activeTab = 'habilidades_spec'">Próximo: Habilidades de Especialização →</button>
       </div>
     </section>
 
-    <!-- TAB 3: 6 Atributos & Status (Capítulo 2, p. 17-21) -->
+    <!-- TAB 3: Habilidades de Especialização (Capítulo 4, p. 49–126) -->
+    <section v-if="activeTab === 'habilidades_spec'" class="tab-pane">
+      <div class="spec-abilities-hero">
+        <div class="spec-hero-top">
+          <div>
+            <h2 class="section-title">Habilidades de Especialização (Capítulo 4)</h2>
+            <p class="section-desc">
+              Todas as habilidades de especialização organizadas em blocos oficiais. A sua especialização atual
+              (<strong>{{ activeSpecBlock.name }}</strong>) aparece em destaque primeiro.
+            </p>
+          </div>
+          <div class="spec-hero-badges">
+            <span class="aptitude-total-pill">
+              Selecionadas: <strong>{{ selectedSpecializationAbilities.length }}</strong>
+            </span>
+            <span class="spec-level-pill">
+              Nível {{ level }} · Recurso: <strong>{{ activeSpecBlock.resourceName }}</strong>
+            </span>
+          </div>
+        </div>
+
+        <!-- Opções Principais da Especialização Ativa -->
+        <div class="spec-config-row">
+          <div class="spec-config-field">
+            <label class="choice-label">Atributo-Chave da Especialização ({{ activeSpecBlock.name }}):</label>
+            <select v-model="specializationChoices.keyAttribute" class="field-select-sm">
+              <option :value="undefined">Automático ({{ activeSpecBlock.keyAttributesLabel }})</option>
+              <option
+                v-for="attrKey in activeSpecBlock.keyAttributes"
+                :key="attrKey"
+                :value="attrKey"
+              >
+                {{ ATTR_LABEL_MAP[attrKey] }}
+              </option>
+            </select>
+          </div>
+
+          <div v-if="effectiveSpecId === 'controlador'" class="spec-config-field">
+            <label class="choice-label">Apogeu (Controlador Nv 6):</label>
+            <select v-model="specializationChoices.apogeu" class="field-select-sm">
+              <option :value="undefined">Selecionar Apogeu...</option>
+              <option value="Especialista em Invocações">Especialista em Invocações</option>
+              <option value="Unificação Focada">Unificação Focada</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- Habilidades já escolhidas na ficha -->
+      <div class="spec-selected-panel">
+        <div class="block-top">
+          <div>
+            <h3 class="subsection-title">Habilidades Adquiridas na Ficha ({{ selectedSpecializationAbilities.length }})</h3>
+            <p class="section-desc">
+              Conforme o livro, a partir do 2º nível você recebe 1 habilidade de especialização por nível (ou pode substituí-la por um Talento).
+            </p>
+          </div>
+        </div>
+
+        <div v-if="selectedSpecializationAbilities.length > 0" class="selected-talents-grid">
+          <div
+            v-for="sel in selectedSpecializationAbilities"
+            :key="sel.instanceId"
+            class="selected-talent-card spec-selected-card"
+          >
+            <div class="st-card-top">
+              <div class="st-title-group">
+                <span class="talent-name">{{ sel.name }}</span>
+                <span class="spec-origin-tag" :class="sel.specializationId">
+                  {{ SPECIALIZATION_BLOCKS.find(b => b.id === sel.specializationId)?.name || sel.specializationId }}
+                </span>
+                <span class="spec-lvl-chip">Nv {{ sel.minLevel }}+</span>
+                <span v-if="sel.page" class="apt-meta-badge">p. {{ sel.page }}</span>
+              </div>
+              <button
+                type="button"
+                class="btn-remove"
+                title="Remover habilidade"
+                @click="removeSpecAbility(sel.instanceId)"
+              >
+                ✕
+              </button>
+            </div>
+            <div v-if="sel.selectedOption" class="selected-option-pill">
+              Opção: <strong>{{ sel.selectedOption }}</strong>
+            </div>
+            <p class="talent-summary">{{ sel.description }}</p>
+          </div>
+        </div>
+
+        <div v-else class="empty-sub">
+          Nenhuma habilidade de especialização adicionada ainda. Escolha nos blocos abaixo.
+        </div>
+      </div>
+
+      <!-- Barra de Busca e Filtros -->
+      <div class="talents-catalog-block">
+        <div class="talents-toolbar">
+          <div>
+            <h3 class="subsection-title">Conjuntos por Especialização (6 Blocos)</h3>
+            <p class="section-desc">Explore cada bloco de habilidades separado por especialização e nível mínimo.</p>
+          </div>
+          <div class="talents-controls">
+            <input
+              v-model="specAbilitySearch"
+              type="text"
+              placeholder="Buscar habilidade, ação, custo ou pré-requisito..."
+              class="field-input-sm talent-search-input"
+            />
+          </div>
+        </div>
+
+        <div class="talent-filter-pills">
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: specBlockFilter === 'todos' }"
+            @click="specBlockFilter = 'todos'"
+          >
+            Todos os 6 Blocos ({{ OFFICIAL_SPECIALIZATION_ABILITIES.length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: specBlockFilter === 'ativa' }"
+            @click="specBlockFilter = 'ativa'"
+          >
+            Apenas {{ activeSpecBlock.name }} ({{ OFFICIAL_SPECIALIZATION_ABILITIES.filter(a => a.specializationId === activeSpecBlock.id).length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: specBlockFilter === 'disponiveis' }"
+            @click="specBlockFilter = 'disponiveis'"
+          >
+            Pré-requisitos Atendidos
+          </button>
+        </div>
+
+        <!-- 6 Blocos de Especialização -->
+        <div class="spec-blocks-stack">
+          <div
+            v-for="block in getFilteredBlocks"
+            :key="block.id"
+            class="spec-block-section"
+            :class="{ 'is-active-spec': block.id === effectiveSpecId }"
+          >
+            <!-- Cabeçalho do Bloco -->
+            <div class="spec-block-header">
+              <div class="spec-block-title-col">
+                <div class="spec-block-title-row">
+                  <h3 class="spec-block-title">{{ block.blockTitle }}</h3>
+                  <span v-if="block.id === effectiveSpecId" class="spec-active-badge">
+                    ★ Especialização Atual
+                  </span>
+                  <span class="apt-meta-badge">Págs. {{ block.pages }}</span>
+                  <span class="spec-count-badge">
+                    {{ getVisibleAbilitiesForBlock(block.id).length }} habilidades · {{ getSelectedCountInBlock(block.id) }} na ficha
+                  </span>
+                </div>
+                <p class="spec-block-focus">{{ block.focus }}</p>
+                <p class="spec-block-examples"><strong>Exemplos:</strong> {{ block.examples }}</p>
+              </div>
+
+              <div class="spec-block-actions">
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm-spec"
+                  @click="toggleSpecBaseFeatures(block.id)"
+                >
+                  {{ isBaseSpecExpanded(block.id) ? 'Ocultar Regras Base' : `Ver Regras Base (${block.baseFeatures.length})` }}
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm-spec"
+                  @click="toggleSpecBlockCollapse(block.id)"
+                >
+                  {{ collapsedSpecBlocks[block.id] ? 'Expandir Bloco ▼' : 'Recolher Bloco ▲' }}
+                </button>
+              </div>
+            </div>
+
+            <!-- Características, Habilidades Base e Grupos de Opções -->
+            <div v-if="isBaseSpecExpanded(block.id) && !collapsedSpecBlocks[block.id]" class="spec-base-panel">
+              <div class="spec-char-grid">
+                <div class="spec-char-item">
+                  <span class="spec-char-lbl">PV Nível 1</span>
+                  <span class="spec-char-val">{{ block.characteristics.hpLevel1 }}</span>
+                </div>
+                <div class="spec-char-item">
+                  <span class="spec-char-lbl">PV / Nível</span>
+                  <span class="spec-char-val">{{ block.characteristics.hpPerLevel }}</span>
+                </div>
+                <div class="spec-char-item">
+                  <span class="spec-char-lbl">{{ block.resourceName }} / Nível</span>
+                  <span class="spec-char-val">{{ block.characteristics.energyPerLevel }}</span>
+                </div>
+                <div class="spec-char-item">
+                  <span class="spec-char-lbl">Treinamentos</span>
+                  <span class="spec-char-val">{{ block.characteristics.trainings }}</span>
+                </div>
+              </div>
+
+              <p class="spec-progression-note">
+                <strong>Progressão:</strong> {{ block.progressionNote }}
+              </p>
+
+              <div class="spec-base-features-list">
+                <h4 class="spec-subpanel-title">Habilidades Base de {{ block.name }}</h4>
+                <div class="spec-base-cards-grid">
+                  <div v-for="bf in block.baseFeatures" :key="bf.name" class="spec-base-card">
+                    <div class="spec-base-card-top">
+                      <span class="spec-base-name">{{ bf.name }}</span>
+                      <div class="spec-base-tags">
+                        <span class="spec-lvl-chip" :class="{ unlocked: level >= bf.minLevel && block.id === effectiveSpecId }">
+                          Nv {{ bf.minLevel }}
+                        </span>
+                        <span class="apt-meta-badge">p. {{ bf.page }}</span>
+                      </div>
+                    </div>
+                    <p class="spec-base-desc">{{ bf.description }}</p>
+
+                    <div v-if="bf.subOptions && bf.subOptions.length > 0" class="spec-suboptions-wrap">
+                      <div
+                        v-for="sub in bf.subOptions"
+                        :key="sub.name"
+                        class="spec-suboption-item"
+                        :class="{
+                          clickable: block.id === effectiveSpecId && !!getBaseFeatureChoiceField(block.id, bf.name),
+                          chosen:
+                            block.id === effectiveSpecId &&
+                            getBaseFeatureChoiceField(block.id, bf.name) &&
+                            isSpecSubChoiceSelected(getBaseFeatureChoiceField(block.id, bf.name)!, sub.name)
+                        }"
+                        @click="
+                          block.id === effectiveSpecId && getBaseFeatureChoiceField(block.id, bf.name)
+                            ? toggleSpecSubChoice(getBaseFeatureChoiceField(block.id, bf.name)!, sub.name)
+                            : undefined
+                        "
+                      >
+                        <div class="spec-subopt-head">
+                          <strong>{{ sub.name }}</strong>
+                          <span
+                            v-if="
+                              block.id === effectiveSpecId &&
+                              getBaseFeatureChoiceField(block.id, bf.name) &&
+                              isSpecSubChoiceSelected(getBaseFeatureChoiceField(block.id, bf.name)!, sub.name)
+                            "
+                            class="spec-subopt-check"
+                          >
+                            ✓ Selecionada
+                          </span>
+                        </div>
+                        <span>{{ sub.description }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="block.choiceGroups.length > 0" class="spec-choice-groups">
+                <div v-for="cg in block.choiceGroups" :key="cg.title" class="spec-choice-group-box">
+                  <div class="spec-cg-header">
+                    <h4 class="spec-subpanel-title">{{ cg.title }}</h4>
+                    <span class="apt-meta-badge">p. {{ cg.page }}</span>
+                  </div>
+                  <div class="spec-suboptions-wrap">
+                    <div
+                      v-for="item in cg.items"
+                      :key="item.name"
+                      class="spec-suboption-item"
+                      :class="{
+                        clickable: block.id === effectiveSpecId && !!getSpecChoiceGroupField(block.id, cg.title),
+                        chosen:
+                          block.id === effectiveSpecId &&
+                          getSpecChoiceGroupField(block.id, cg.title) &&
+                          isSpecSubChoiceSelected(getSpecChoiceGroupField(block.id, cg.title)!, item.name)
+                      }"
+                      @click="
+                        block.id === effectiveSpecId && getSpecChoiceGroupField(block.id, cg.title)
+                          ? toggleSpecSubChoice(getSpecChoiceGroupField(block.id, cg.title)!, item.name)
+                          : undefined
+                      "
+                    >
+                      <div class="spec-subopt-head">
+                        <strong>{{ item.name }}</strong>
+                        <span
+                          v-if="
+                            block.id === effectiveSpecId &&
+                            getSpecChoiceGroupField(block.id, cg.title) &&
+                            isSpecSubChoiceSelected(getSpecChoiceGroupField(block.id, cg.title)!, item.name)
+                          "
+                          class="spec-subopt-check"
+                        >
+                          ✓ Na ficha
+                        </span>
+                      </div>
+                      <span>{{ item.description }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Habilidades Selecionáveis do Bloco (separadas por nível) -->
+            <div v-if="!collapsedSpecBlocks[block.id]" class="spec-block-body">
+              <div
+                v-for="tier in groupBlockAbilitiesByLevel(block.id)"
+                :key="`${block.id}-lvl-${tier.level}`"
+                class="spec-level-tier"
+              >
+                <div class="spec-tier-header">
+                  <span class="spec-tier-badge">Habilidades de {{ tier.level }}º Nível</span>
+                  <span class="spec-tier-count">{{ tier.abilities.length }} opções</span>
+                </div>
+
+                <div class="talents-catalog-grid">
+                  <div
+                    v-for="ability in tier.abilities"
+                    :key="ability.id"
+                    class="talent-catalog-card spec-ability-card"
+                    :class="{
+                      'req-unmet': !getSpecAbilityEval(ability).met,
+                      'is-selected-card': isSpecAbilitySelected(ability.id)
+                    }"
+                  >
+                    <div class="talent-card-header">
+                      <div>
+                        <h4 class="talent-name">{{ ability.name }}</h4>
+                        <div class="talent-badges-row">
+                          <span class="spec-lvl-chip">Nv {{ ability.minLevel }}+</span>
+                          <span class="apt-meta-badge">{{ ability.actionType }}</span>
+                          <span v-if="ability.costLabel" class="apt-cost-badge">{{ ability.costLabel }}</span>
+                          <span v-if="ability.repeatable" class="talent-badge-repeat">Repetível</span>
+                          <span class="apt-meta-badge">p. {{ ability.page }}</span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        class="btn-add-talent"
+                        :disabled="isSpecAbilityDisabled(ability)"
+                        @click="addSpecAbility(ability)"
+                      >
+                        {{
+                          isSpecAbilityDisabled(ability)
+                            ? 'Adicionada ✓'
+                            : isSpecAbilitySelected(ability.id)
+                              ? '+ Repetir'
+                              : '+ Adicionar'
+                        }}
+                      </button>
+                    </div>
+
+                    <div v-if="getSpecAbilityEval(ability).checks.length > 0" class="prereq-list">
+                      <span
+                        v-for="(chk, idx) in getSpecAbilityEval(ability).checks"
+                        :key="idx"
+                        class="prereq-chip"
+                        :class="chk.ok ? 'ok' : 'missing'"
+                      >
+                        {{ chk.ok ? '✓' : '✕' }} {{ chk.label }}
+                      </span>
+                    </div>
+
+                    <p class="talent-summary">{{ ability.description }}</p>
+
+                    <div v-if="getSpecAbilityChoiceOptions(ability).length > 0" class="talent-choice-box">
+                      <label class="choice-label">Escolha / Foco:</label>
+                      <select
+                        :value="pendingSpecAbilityChoices[ability.id] || getSpecAbilityChoiceOptions(ability)[0]"
+                        class="field-select-sm"
+                        @change="pendingSpecAbilityChoices[ability.id] = ($event.target as HTMLSelectElement).value"
+                      >
+                        <option
+                          v-for="opt in getSpecAbilityChoiceOptions(ability)"
+                          :key="opt"
+                          :value="opt"
+                        >
+                          {{ opt }}
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="groupBlockAbilitiesByLevel(block.id).length === 0" class="empty-sub">
+                Nenhuma habilidade neste bloco corresponde ao filtro atual.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-nav-row">
+        <button type="button" class="btn-prev" @click="activeTab = 'origem'">← Origem & Especialização</button>
+        <button type="button" class="btn-next" @click="activeTab = 'atributos'">Próximo: Atributos & Resistências →</button>
+      </div>
+    </section>
+
+    <!-- TAB 4: 6 Atributos & Status (Capítulo 2, p. 17-21) -->
     <section v-if="activeTab === 'atributos'" class="tab-pane">
       <h2 class="section-title">Nível, Atributos e Status (Regras Oficiais)</h2>
       <p class="section-desc">Progressão de nível e os seis atributos oficiais do sistema (p. 17): FOR, DES, CON, INT, SAB e PRE.</p>
@@ -1003,7 +2253,7 @@ const handleSave = () => {
       </div>
 
       <div class="tab-nav-row">
-        <button type="button" class="btn-prev" @click="activeTab = 'origem'">← Origem & Especialização</button>
+        <button type="button" class="btn-prev" @click="activeTab = 'habilidades_spec'">← Habilidades de Especialização</button>
         <button type="button" class="btn-next" @click="activeTab = 'pericias'">Próximo: Perícias →</button>
       </div>
     </section>
@@ -1069,7 +2319,7 @@ const handleSave = () => {
                 />
               </td>
               <td class="text-right tabular-nums font-bold bonus-cell">
-                {{ getSkillTotal(sk.attribute, sk.training, sk.otherBonus) >= 0 ? `+${getSkillTotal(sk.attribute, sk.training, sk.otherBonus)}` : getSkillTotal(sk.attribute, sk.training, sk.otherBonus) }}
+                {{ getSkillTotal(sk.attribute, sk.training, sk.otherBonus, sk.name) >= 0 ? `+${getSkillTotal(sk.attribute, sk.training, sk.otherBonus, sk.name)}` : getSkillTotal(sk.attribute, sk.training, sk.otherBonus, sk.name) }}
               </td>
             </tr>
           </tbody>
@@ -1099,18 +2349,91 @@ const handleSave = () => {
         </button>
       </div>
 
-      <!-- Quick Presets -->
+      <!-- Quick Presets (Catálogo Completo de Armas v1.1b) -->
       <div class="presets-bar">
-        <span class="presets-label">Adicionar Rápido do Livro:</span>
+        <div class="presets-top-row">
+          <div>
+            <span class="presets-label">Catálogo Oficial de Armas ({{ ALL_WEAPON_CATALOG.length }} armas disponíveis):</span>
+            <p class="presets-subhint">As armas físicas selecionadas aqui aparecem automaticamente na aba 8. Inventário.</p>
+          </div>
+          <input
+            v-model="weaponSearch"
+            type="text"
+            placeholder="Buscar arma, grupo ou propriedade..."
+            class="field-input-sm weapon-search-input"
+          />
+        </div>
+
+        <div class="weapon-filter-pills">
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'todos' }"
+            @click="weaponFilter = 'todos'"
+          >
+            Todas ({{ ALL_WEAPON_CATALOG.length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'simples' }"
+            @click="weaponFilter = 'simples'"
+          >
+            Simples ({{ ALL_WEAPON_CATALOG.filter(w => w.tier === 'simples').length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'complexa' }"
+            @click="weaponFilter = 'complexa'"
+          >
+            Complexas ({{ ALL_WEAPON_CATALOG.filter(w => w.tier === 'complexa').length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'corpo_a_corpo' }"
+            @click="weaponFilter = 'corpo_a_corpo'"
+          >
+            Corpo a Corpo
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'distancia' }"
+            @click="weaponFilter = 'distancia'"
+          >
+            À Distância
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'arremesso' }"
+            @click="weaponFilter = 'arremesso'"
+          >
+            Arremesso
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: weaponFilter === 'amaldiçoada' }"
+            @click="weaponFilter = 'amaldiçoada'"
+          >
+            Amaldiçoadas
+          </button>
+        </div>
+
         <div class="presets-buttons">
           <button 
-            v-for="preset in STANDARD_WEAPON_PRESETS" 
-            :key="preset.name" 
+            v-for="preset in filteredWeaponCatalog" 
+            :key="preset.catalogId" 
             type="button" 
             class="btn-preset"
+            :title="preset.description || preset.properties"
             @click="addWeaponPreset(preset)"
           >
-            + {{ preset.name }} ({{ preset.damageDice }})
+            <span>+ {{ preset.name }}</span>
+            <span class="preset-meta-tag">{{ preset.damageDice }} · {{ preset.spaces }} esp. · Custo {{ preset.cost }}</span>
           </button>
         </div>
       </div>
@@ -1128,6 +2451,7 @@ const handleSave = () => {
             <label class="field-label">Categoria</label>
             <select v-model="newWeapon.category" class="field-select">
               <option value="Simples">Arma Simples</option>
+              <option value="Complexa">Arma Complexa</option>
               <option value="Marcial">Arma Marcial</option>
               <option value="Amaldiçoada">Ferramenta Amaldiçoada</option>
               <option value="Desarmado">Ataque Desarmado</option>
@@ -1197,6 +2521,16 @@ const handleSave = () => {
             <input v-model="newWeapon.range" type="text" placeholder="Ex: Corpo a corpo (1,5m), 9m, 18m..." class="field-input" />
           </div>
 
+          <div class="form-group">
+            <label class="field-label">Peso no Inventário (Espaços)</label>
+            <input v-model.number="newWeapon.spaces" type="number" min="0" step="0.5" placeholder="1" class="field-input" />
+          </div>
+
+          <div class="form-group">
+            <label class="field-label">Preço / Custo</label>
+            <input v-model.number="newWeapon.cost" type="number" min="0" max="10" placeholder="1" class="field-input" />
+          </div>
+
           <div class="form-group col-2">
             <label class="field-label">Propriedades</label>
             <input v-model="newWeapon.properties" type="text" placeholder="Ex: Ágil, Versátil, Duas Mãos, Amaldiçoada Grau 2..." class="field-input" />
@@ -1264,6 +2598,14 @@ const handleSave = () => {
             <strong>Propriedades:</strong> {{ wp.properties }}
           </div>
 
+          <div v-if="isPhysicalWeapon(wp)" class="wp-inv-meta">
+            <span>Espaços: <strong>{{ getWeaponDefaultSpaces(wp) }}</strong></span>
+            <span>·</span>
+            <span>Custo: <strong>{{ getWeaponDefaultCost(wp) }}</strong></span>
+            <span>·</span>
+            <span>Qtd: <strong>{{ wp.quantity ?? 1 }}</strong></span>
+          </div>
+
           <p v-if="wp.description" class="wp-desc">{{ wp.description }}</p>
         </div>
       </div>
@@ -1274,8 +2616,275 @@ const handleSave = () => {
       </div>
     </section>
 
-    <!-- TAB 5: Técnicas e Votos Vinculativos (Capítulo 9 e 10) -->
+    <!-- TAB 6: Aptidões, Técnicas e Votos Vinculativos -->
     <section v-if="activeTab === 'tecnicas'" class="tab-pane">
+      <!-- Níveis de Aptidão Amaldiçoada -->
+      <div class="aptitudes-block">
+        <div class="block-top">
+          <div>
+            <h2 class="section-title">Níveis de Aptidão Amaldiçoada</h2>
+            <p class="section-desc">
+              Distribua seus pontos de aptidão (0 a 5) entre os 5 ramos. Ganha +1 ponto nos níveis pares e +2 nos níveis 10 e 20 (+bônus de talentos).
+            </p>
+          </div>
+          <div v-if="!isRestricted" class="aptitude-budget-pills">
+            <div
+              class="aptitude-total-pill"
+              :class="{ 'over-budget': totalAptitudeLevels > earnedAptitudePoints.total }"
+              title="Pontos ganhos por nível e talentos (Aptidão Desenvolvida / Estudo Amaldiçoado)"
+            >
+              Distribuídos: <strong>{{ totalAptitudeLevels }}</strong> / {{ earnedAptitudePoints.total }} ganhos
+            </div>
+            <div class="aptitude-sub-pill">
+              Nível: +{{ earnedAptitudePoints.fromLevel }} · Talentos: +{{ earnedAptitudePoints.fromTalents }}
+            </div>
+          </div>
+        </div>
+
+        <div v-if="isRestricted" class="restricted-notice">
+          <div class="notice-title">Restrição Celestial</div>
+          <p class="notice-body">Personagens com Restrição Celestial não possuem energia amaldiçoada nem níveis de aptidão em Jujutsu.</p>
+        </div>
+
+        <template v-else>
+          <div class="aptitudes-grid">
+            <div v-for="apt in OFFICIAL_APTITUDES" :key="apt.key" class="aptitude-card">
+              <div class="aptitude-card-header">
+                <div>
+                  <div class="aptitude-title-line">
+                    <span class="aptitude-sigla-chip">{{ APTITUDE_SIGLA_BY_KEY[apt.key] }}</span>
+                    <h3 class="aptitude-name">{{ apt.name }}</h3>
+                  </div>
+                  <p class="aptitude-desc">{{ apt.description }}</p>
+                </div>
+                <span class="aptitude-level-badge">Nível {{ aptitudes[apt.key] }}</span>
+              </div>
+
+              <div class="aptitude-levels-row">
+                <button
+                  v-for="lvl in [0, 1, 2, 3, 4, 5]"
+                  :key="lvl"
+                  type="button"
+                  class="aptitude-lvl-btn"
+                  :class="{
+                    active: aptitudes[apt.key] === lvl,
+                    filled: lvl > 0 && aptitudes[apt.key] >= lvl
+                  }"
+                  @click="setAptitudeLevel(apt.key, lvl)"
+                >
+                  {{ lvl }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="passiveAptitudeSummary.length > 0" class="apt-passive-bar">
+            <span class="apt-passive-lbl">Bônus Passivos Ativos:</span>
+            <span v-for="(chip, idx) in passiveAptitudeSummary" :key="idx" class="apt-passive-chip">
+              {{ chip }}
+            </span>
+          </div>
+        </template>
+      </div>
+
+      <!-- Aptidões Amaldiçoadas Adquiridas & Catálogo (67 Aptidões Oficiais) -->
+      <div v-if="!isRestricted" class="aptitude-abilities-block">
+        <div class="block-top">
+          <div>
+            <h2 class="section-title">Aptidões Amaldiçoadas Adquiridas ({{ selectedAptitudes.length }})</h2>
+            <p class="section-desc">Aptidões ativas e passivas escolhidas dos ramos de Aura, Controle & Leitura, Domínio, Barreira, Energia Reversa e Especial.</p>
+          </div>
+          <button
+            type="button"
+            class="btn-secondary"
+            @click="showDomainRules = !showDomainRules"
+          >
+            {{ showDomainRules ? 'Ocultar Regras de Domínio' : 'Regras de Domínios & Barreiras' }}
+          </button>
+        </div>
+
+        <div v-if="showDomainRules" class="rules-guide-box">
+          <h3 class="subsection-title">Regras de Domínios & Barreiras</h3>
+          <div class="domain-rules-grid">
+            <div class="domain-rule-card">
+              <h4>Confronto de Domínios</h4>
+              <ul class="guide-rules-list">
+                <li v-for="(item, idx) in DOMAIN_AND_BARRIER_RULES.confronto" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div class="domain-rule-card">
+              <h4>Contestação de Domínio</h4>
+              <ul class="guide-rules-list">
+                <li v-for="(item, idx) in DOMAIN_AND_BARRIER_RULES.contestacao" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div class="domain-rule-card">
+              <h4>Barreiras & Cortinas</h4>
+              <ul class="guide-rules-list">
+                <li v-for="(item, idx) in DOMAIN_AND_BARRIER_RULES.barreirasECortinas" :key="idx">{{ item }}</li>
+              </ul>
+            </div>
+            <div class="domain-rule-card">
+              <h4>Exaustão de Técnica</h4>
+              <div class="exaustao-list">
+                <div v-for="(ex, idx) in DOMAIN_AND_BARRIER_RULES.exaustao" :key="idx" class="exaustao-row">
+                  <span>{{ ex.tipo }}</span>
+                  <strong>{{ ex.rodadas }}</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="selectedAptitudes.length > 0" class="selected-aptitudes-grid">
+          <div v-for="sel in selectedAptitudes" :key="sel.instanceId" class="selected-aptitude-card">
+            <div class="st-card-top">
+              <div class="st-title-group">
+                <span class="talent-name">{{ sel.name }}</span>
+                <span class="apt-cat-tag" :class="sel.category">
+                  {{ APTITUDE_CATEGORY_LABELS[sel.category] }}
+                </span>
+              </div>
+              <button type="button" class="btn-remove" title="Remover aptidão" @click="removeAptitude(sel.instanceId)">✕</button>
+            </div>
+            <div v-if="sel.selectedOption" class="selected-option-pill">
+              Elemento: <strong>{{ sel.selectedOption }}</strong>
+            </div>
+            <div v-if="getLiveMetric(sel.aptitudeId)" class="apt-live-metric-pill">
+              {{ getLiveMetric(sel.aptitudeId) }}
+            </div>
+            <p class="talent-summary">{{ sel.summary }}</p>
+          </div>
+        </div>
+
+        <div v-else class="empty-sub" style="margin-bottom: 1.75rem;">
+          Nenhuma aptidão amaldiçoada adicionada ainda. Explore o catálogo abaixo.
+        </div>
+
+        <!-- Catálogo das 67 Aptidões -->
+        <div class="talents-catalog-block" style="margin-top: 1.25rem;">
+          <div class="talents-toolbar">
+            <div>
+              <h3 class="subsection-title" style="margin-bottom: 0.25rem;">Catálogo de Aptidões Amaldiçoadas ({{ OFFICIAL_APTITUDE_ABILITIES.length }})</h3>
+              <p class="section-desc" style="margin-bottom: 0;">Verifique os pré-requisitos em tempo real, escolha elementos quando aplicável e adicione à ficha.</p>
+            </div>
+            <div class="talents-controls">
+              <input
+                v-model="aptitudeSearch"
+                type="text"
+                placeholder="Buscar aptidão por nome ou efeito..."
+                class="field-input-sm talent-search-input"
+              />
+            </div>
+          </div>
+
+          <div class="talent-filter-pills">
+            <button
+              type="button"
+              class="talent-filter-btn"
+              :class="{ active: aptitudeCategoryFilter === 'todos' }"
+              @click="aptitudeCategoryFilter = 'todos'"
+            >
+              Todas ({{ OFFICIAL_APTITUDE_ABILITIES.length }})
+            </button>
+            <button
+              v-for="sig in APTITUDE_SIGLAS"
+              :key="sig.sigla"
+              type="button"
+              class="talent-filter-btn"
+              :class="{ active: aptitudeCategoryFilter === (sig.key === 'controleLeitura' ? 'controle_leitura' : sig.key === 'energiaReversa' ? 'energia_reversa' : sig.key) }"
+              @click="aptitudeCategoryFilter = (sig.key === 'controleLeitura' ? 'controle_leitura' : sig.key === 'energiaReversa' ? 'energia_reversa' : sig.key)"
+            >
+              {{ sig.nome }} ({{ sig.sigla }})
+            </button>
+            <button
+              type="button"
+              class="talent-filter-btn"
+              :class="{ active: aptitudeCategoryFilter === 'especial' }"
+              @click="aptitudeCategoryFilter = 'especial'"
+            >
+              Especiais ({{ OFFICIAL_APTITUDE_ABILITIES.filter(a => a.categoria === 'especial').length }})
+            </button>
+            <button
+              type="button"
+              class="talent-filter-btn"
+              :class="{ active: aptitudeCategoryFilter === 'disponiveis' }"
+              @click="aptitudeCategoryFilter = 'disponiveis'"
+            >
+              Pré-requisitos Atendidos
+            </button>
+          </div>
+
+          <div class="talents-catalog-grid">
+            <div
+              v-for="apt in filteredAptitudes"
+              :key="apt.id"
+              class="talent-catalog-card"
+              :class="{ 'req-unmet': !getAptitudeEval(apt).met }"
+            >
+              <div class="talent-card-header">
+                <div>
+                  <h3 class="talent-name">{{ apt.nome }}</h3>
+                  <div class="talent-badges-row">
+                    <span class="apt-cat-tag" :class="apt.categoria">
+                      {{ APTITUDE_CATEGORY_LABELS[apt.categoria] }}
+                    </span>
+                    <span v-if="apt.acao" class="apt-meta-badge">
+                      {{ APTITUDE_ACTION_LABELS[apt.acao] || apt.acao }}
+                    </span>
+                    <span v-if="apt.custo_pe !== undefined" class="apt-cost-badge">
+                      {{ apt.custo_pe }} PE
+                    </span>
+                    <span v-else-if="apt.custo" class="apt-cost-badge">
+                      {{ apt.custo }}
+                    </span>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  class="btn-add-talent"
+                  :disabled="hasSelectedAptitude(apt.id)"
+                  @click="addAptitude(apt)"
+                >
+                  {{ hasSelectedAptitude(apt.id) ? 'Adicionada ✓' : '+ Adicionar' }}
+                </button>
+              </div>
+
+              <div v-if="getAptitudeEval(apt).checks.length > 0" class="prereq-list">
+                <span
+                  v-for="(chk, idx) in getAptitudeEval(apt).checks"
+                  :key="idx"
+                  class="prereq-chip"
+                  :class="chk.ok ? 'ok' : 'missing'"
+                >
+                  {{ chk.ok ? '✓' : '✕' }} {{ chk.label }}
+                </span>
+              </div>
+
+              <div v-if="getLiveMetric(apt.id)" class="apt-live-metric-pill">
+                {{ getLiveMetric(apt.id) }}
+              </div>
+
+              <p class="talent-summary">{{ apt.resumo }}</p>
+
+              <div v-if="getAptitudeChoiceOptions(apt).length > 0" class="talent-choice-box">
+                <label class="choice-label">Elemento:</label>
+                <select
+                  :value="pendingAptitudeChoices[apt.id] || getAptitudeChoiceOptions(apt)[0]"
+                  class="field-select-sm"
+                  @change="pendingAptitudeChoices[apt.id] = ($event.target as HTMLSelectElement).value"
+                >
+                  <option v-for="opt in getAptitudeChoiceOptions(apt)" :key="opt" :value="opt">
+                    {{ opt }}
+                  </option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="techniques-block">
         <div class="block-top">
           <div>
@@ -1434,7 +3043,530 @@ const handleSave = () => {
 
       <div class="tab-nav-row">
         <button type="button" class="btn-prev" @click="activeTab = 'armas'">← Armas & Ataques</button>
-                <button type="button" class="btn-save" :disabled="isSaving" @click="handleSave">
+        <button type="button" class="btn-next" @click="activeTab = 'talentos'">Próximo: Talentos →</button>
+      </div>
+    </section>
+
+    <!-- TAB 7: Talentos (Livro Básico v1.1b) -->
+    <section v-if="activeTab === 'talentos'" class="tab-pane">
+      <div class="talents-selected-block">
+        <div class="block-top">
+          <div>
+            <h2 class="section-title">Talentos Selecionados ({{ talents.length }})</h2>
+            <p class="section-desc">Talentos adicionados à ficha do personagem. Talentos com o título "Adepto" têm limite máximo de 2 por personagem.</p>
+          </div>
+          <div class="aptitude-total-pill">
+            Adeptos: <strong>{{ adeptoCount }}</strong> / 2
+          </div>
+        </div>
+
+        <div v-if="talents.length > 0" class="selected-talents-grid">
+          <div v-for="sel in talents" :key="sel.instanceId" class="selected-talent-card">
+            <div class="st-card-top">
+              <div class="st-title-group">
+                <span class="talent-name">{{ sel.name }}</span>
+                <span class="talent-cat-tag" :class="sel.category">
+                  {{ sel.category === 'origem' ? 'Origem' : 'Geral' }}
+                </span>
+              </div>
+              <button type="button" class="btn-remove" @click="removeTalent(sel.instanceId)" title="Remover talento">✕</button>
+            </div>
+            <div v-if="sel.selectedOption" class="selected-option-pill">
+              Escolha: <strong>{{ sel.selectedOption }}</strong>
+            </div>
+            <p class="talent-summary">{{ sel.summary }}</p>
+          </div>
+        </div>
+
+        <div v-else class="empty-sub">
+          Nenhum talento selecionado ainda. Escolha abaixo no catálogo de Talentos Gerais e de Origem.
+        </div>
+      </div>
+
+      <div class="talents-catalog-block">
+        <div class="talents-toolbar">
+          <div>
+            <h2 class="section-title">Catálogo de Talentos (v1.1b)</h2>
+            <p class="section-desc">Consulte pré-requisitos, filtros e adicione os talentos ao personagem.</p>
+          </div>
+          <div class="talents-controls">
+            <input
+              v-model="talentSearch"
+              type="text"
+              placeholder="Buscar talento por nome ou efeito..."
+              class="field-input-sm talent-search-input"
+            />
+          </div>
+        </div>
+
+        <div class="talent-filter-pills">
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentCategoryFilter === 'todos' }"
+            @click="talentCategoryFilter = 'todos'"
+          >
+            Todos ({{ OFFICIAL_TALENTS.length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentCategoryFilter === 'geral' }"
+            @click="talentCategoryFilter = 'geral'"
+          >
+            Gerais ({{ OFFICIAL_TALENTS.filter(t => t.categoria === 'geral').length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentCategoryFilter === 'origem' }"
+            @click="talentCategoryFilter = 'origem'"
+          >
+            De Origem ({{ OFFICIAL_TALENTS.filter(t => t.categoria === 'origem').length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentCategoryFilter === 'disponiveis' }"
+            @click="talentCategoryFilter = 'disponiveis'"
+          >
+            Pré-requisitos Atendidos
+          </button>
+        </div>
+
+        <div class="talents-catalog-grid">
+          <div
+            v-for="talent in filteredTalents"
+            :key="talent.id"
+            class="talent-catalog-card"
+            :class="{ 'req-unmet': !getTalentEval(talent).met }"
+          >
+            <div class="talent-card-header">
+              <div>
+                <h3 class="talent-name">{{ talent.nome }}</h3>
+                <div class="talent-badges-row">
+                  <span class="talent-cat-tag" :class="talent.categoria">
+                    {{ talent.categoria === 'origem' ? `Origem · ${talent.prerequisitos.origem}` : 'Talento Geral' }}
+                  </span>
+                  <span v-if="talent.limite_adepto" class="talent-badge-adepto">Adepto (máx. 2)</span>
+                  <span v-if="talent.repetivel?.permitido" class="talent-badge-repeat">Repetível</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="btn-add-talent"
+                :disabled="isTalentBlockedByRepeatRule(talent)"
+                @click="addTalent(talent)"
+              >
+                {{ isTalentBlockedByRepeatRule(talent) ? 'Já adicionado ✓' : '+ Adicionar' }}
+              </button>
+            </div>
+
+            <div v-if="getTalentEval(talent).checks.length > 0" class="prereq-list">
+              <span
+                v-for="(chk, idx) in getTalentEval(talent).checks"
+                :key="idx"
+                class="prereq-chip"
+                :class="chk.ok ? 'ok' : 'missing'"
+              >
+                {{ chk.ok ? '✓' : '✕' }} {{ chk.label }}
+              </span>
+            </div>
+
+            <p class="talent-summary">{{ talent.resumo }}</p>
+
+            <div v-if="getTalentChoiceOptions(talent).length > 0" class="talent-choice-box">
+              <label class="choice-label">Opção / Foco:</label>
+              <select
+                :value="pendingTalentChoices[talent.id] || getTalentChoiceOptions(talent)[0]"
+                class="field-select-sm"
+                @change="pendingTalentChoices[talent.id] = ($event.target as HTMLSelectElement).value"
+              >
+                <option v-for="opt in getTalentChoiceOptions(talent)" :key="opt" :value="opt">
+                  {{ opt }}
+                </option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-nav-row">
+        <button type="button" class="btn-prev" @click="activeTab = 'tecnicas'">← Aptidões, Técnicas & Votos</button>
+        <button type="button" class="btn-next" @click="activeTab = 'inventario'">Próximo: Inventário →</button>
+      </div>
+    </section>
+
+    <!-- TAB 8: Inventário & Equipamentos (Livro Básico v1.1b) -->
+    <section v-if="activeTab === 'inventario'" class="tab-pane">
+      <div class="weapons-header">
+        <div>
+          <h2 class="section-title">Inventário & Equipamentos</h2>
+          <p class="section-desc">Gerencie armas, uniformes, escudos, kits de ferramentas e itens especiais. Todas as armas físicas selecionadas na aba 6 aparecem automaticamente aqui.</p>
+        </div>
+
+        <div class="inv-header-actions">
+          <button
+            type="button"
+            class="btn-secondary"
+            @click="showPropertiesGuide = !showPropertiesGuide"
+          >
+            {{ showPropertiesGuide ? 'Ocultar Regras' : 'Regras & Propriedades' }}
+          </button>
+          <button
+            type="button"
+            class="btn-action-primary"
+            @click="showCustomItemForm = !showCustomItemForm"
+          >
+            {{ showCustomItemForm ? 'Fechar Formulário' : '+ Item Personalizado' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Capacidade de Carga & Grau -->
+      <div class="inventory-metrics-bar">
+        <div class="inv-metric-card" :class="overloadState.status">
+          <span class="inv-metric-lbl">Espaços Ocupados</span>
+          <span class="inv-metric-val">
+            {{ usedSpaces }} / {{ carryLimit }}
+          </span>
+          <span class="inv-metric-sub">
+            Limite máximo absoluto: {{ carryLimit * 2 }} espaços
+          </span>
+        </div>
+
+        <div class="inv-metric-card">
+          <span class="inv-metric-lbl">Regra de Limite (FOR)</span>
+          <span class="inv-metric-val">{{ carryLimit }} espaços</span>
+          <div class="inv-cap-bonus-row">
+            <span>Base 8 + 2×({{ modFor >= 0 ? `+${modFor}` : modFor }})</span>
+            <label class="inv-cap-extra">
+              Extra:
+              <input v-model.number="inventoryCapacityBonus" type="number" class="inv-tiny-input" title="Bônus de espaço (ex: Maldição de Bolso, talento)" />
+            </label>
+          </div>
+        </div>
+
+        <div class="inv-metric-card">
+          <span class="inv-metric-lbl">Ganho por Grau ({{ calculatedGrade }})</span>
+          <span class="inv-metric-val grade-val">{{ currentGradeBudget.resumo }}</span>
+          <span class="inv-metric-sub">Conjunto gratuito de equipamentos por missão</span>
+        </div>
+      </div>
+
+      <!-- Overload / Active Effects Banners -->
+      <div v-if="overloadState.status !== 'normal'" class="overload-banner" :class="overloadState.status">
+        <strong>
+          {{ overloadState.status === 'excedido' ? 'Capacidade Máxima Excedida!' : 'Sobrecarga Ativa:' }}
+        </strong>
+        Você está carregando {{ usedSpaces }} espaços (limite {{ carryLimit }}).
+        Penalidade aplicada: <strong>-5 na Defesa</strong> e <strong>-4,5m no Deslocamento</strong>.
+      </div>
+
+      <div v-if="equippedEffects.activeDescriptions.length > 0" class="active-equip-bar">
+        <span class="ae-title">Efeitos de Equipamentos Equipados:</span>
+        <span v-for="(desc, idx) in equippedEffects.activeDescriptions" :key="idx" class="ae-chip">
+          {{ desc }}
+        </span>
+        <span v-if="equippedEffects.dexPenalty !== 0" class="ae-chip penalty">
+          Penalidade em perícias de DES: {{ equippedEffects.dexPenalty }}
+        </span>
+      </div>
+
+      <!-- Formulário de Item Personalizado -->
+      <div v-if="showCustomItemForm" class="tech-form-card">
+        <h3 class="subsection-title">Adicionar Item Personalizado ao Inventário</h3>
+        <div class="form-grid">
+          <div class="form-group col-2">
+            <label class="field-label">Nome do Item *</label>
+            <input v-model="newCustomItem.name" type="text" placeholder="Ex: Pepita de ouro, Mochila tática, Lanterna..." class="field-input" />
+          </div>
+
+          <div class="form-group">
+            <label class="field-label">Categoria</label>
+            <select v-model="newCustomItem.category" class="field-select-training">
+              <option value="outro">Outro / Geral</option>
+              <option value="acessorio">Acessório</option>
+              <option value="uniforme">Uniforme</option>
+              <option value="escudo">Escudo</option>
+              <option value="kit">Kit de Ferramentas</option>
+              <option value="farmaco">Fármaco</option>
+              <option value="mistura">Mistura</option>
+              <option value="talisma">Talismã</option>
+              <option value="espiritual">Espiritual</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <label class="field-label">Quantidade</label>
+            <input v-model.number="newCustomItem.quantity" type="number" min="1" class="field-input" />
+          </div>
+
+          <div class="form-group">
+            <label class="field-label">Peso (Espaços por unidade)</label>
+            <input v-model.number="newCustomItem.spaces" type="number" min="0" step="0.5" class="field-input" />
+          </div>
+
+          <div class="form-group">
+            <label class="field-label">Preço / Custo</label>
+            <input v-model.number="newCustomItem.cost" type="number" min="0" class="field-input" />
+          </div>
+
+          <div class="form-group col-2">
+            <label class="field-label">Descrição / Observação</label>
+            <textarea v-model="newCustomItem.summary" rows="2" placeholder="Efeito, notas ou detalhes do item..." class="field-textarea"></textarea>
+          </div>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" class="btn-cancel" @click="showCustomItemForm = false">Cancelar</button>
+          <button type="button" class="btn-save" @click="handleAddCustomItem">Adicionar Item</button>
+        </div>
+      </div>
+
+      <!-- Tabela Principal do Inventário (Armas da aba 5 + Equipamentos) -->
+      <div class="inventory-table-wrap">
+        <div class="inv-table-banner">INVENTÁRIO</div>
+        <table class="inventory-table">
+          <thead>
+            <tr>
+              <th>NOME DO ITEM</th>
+              <th class="col-num">QUANT.</th>
+              <th class="col-num">PESO</th>
+              <th class="col-num">PREÇO</th>
+              <th class="col-center">EQUIP.</th>
+              <th class="col-right">AÇÕES</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="physicalWeapons.length === 0 && inventory.length === 0">
+              <td colspan="6" class="inv-empty-cell">
+                Nenhum item ou arma física no inventário. Adicione armas na aba 5 ou escolha equipamentos no catálogo abaixo.
+              </td>
+            </tr>
+
+            <!-- Armas sincronizadas automaticamente da Aba 5 -->
+            <tr v-for="wp in physicalWeapons" :key="`inv-wp-${wp.id}`" class="inv-row weapon-sync-row">
+              <td>
+                <div class="inv-item-title-row">
+                  <span class="inv-item-name">{{ wp.name }}</span>
+                  <span class="inv-cat-badge arma">Arma · Aba 5</span>
+                </div>
+                <div class="inv-item-sub">
+                  {{ wp.damageDice }} ({{ wp.damageType }}) · Crítico {{ wp.critical }}
+                  <template v-if="wp.properties"> · {{ wp.properties }}</template>
+                </div>
+              </td>
+              <td class="col-num">
+                <input
+                  :value="wp.quantity ?? 1"
+                  type="number"
+                  min="1"
+                  class="inv-cell-input"
+                  @input="wp.quantity = Math.max(1, Number(($event.target as HTMLInputElement).value) || 1)"
+                />
+              </td>
+              <td class="col-num">
+                <input
+                  :value="getWeaponDefaultSpaces(wp)"
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  class="inv-cell-input"
+                  @input="wp.spaces = Math.max(0, Number(($event.target as HTMLInputElement).value) || 0)"
+                />
+              </td>
+              <td class="col-num">
+                <input
+                  :value="getWeaponDefaultCost(wp)"
+                  type="number"
+                  min="0"
+                  class="inv-cell-input"
+                  @input="wp.cost = Math.max(0, Number(($event.target as HTMLInputElement).value) || 0)"
+                />
+              </td>
+              <td class="col-center">
+                <input
+                  :checked="wp.equipped !== false"
+                  type="checkbox"
+                  class="st-checkbox"
+                  title="Arma equipada"
+                  @change="wp.equipped = ($event.target as HTMLInputElement).checked"
+                />
+              </td>
+              <td class="col-right">
+                <button
+                  type="button"
+                  class="btn-del-sm"
+                  title="Remover arma (também remove da Aba 5)"
+                  @click="removeWeapon(wp.id)"
+                >
+                  ✕
+                </button>
+              </td>
+            </tr>
+
+            <!-- Demais itens do Inventário -->
+            <tr v-for="item in inventory" :key="item.id" class="inv-row">
+              <td>
+                <div class="inv-item-title-row">
+                  <span class="inv-item-name">{{ item.name }}</span>
+                  <span class="inv-cat-badge" :class="item.category">
+                    {{ INVENTORY_CATEGORY_LABELS[item.category] }}
+                  </span>
+                </div>
+                <div v-if="item.summary" class="inv-item-sub">{{ item.summary }}</div>
+              </td>
+              <td class="col-num">
+                <input
+                  v-model.number="item.quantity"
+                  type="number"
+                  min="1"
+                  class="inv-cell-input"
+                />
+              </td>
+              <td class="col-num">
+                <input
+                  v-model.number="item.spaces"
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  class="inv-cell-input"
+                />
+              </td>
+              <td class="col-num">
+                <input
+                  v-model.number="item.cost"
+                  type="number"
+                  min="0"
+                  class="inv-cell-input"
+                />
+              </td>
+              <td class="col-center">
+                <input
+                  v-if="item.category === 'uniforme' || item.category === 'escudo' || item.category === 'acessorio' || item.category === 'outro'"
+                  :checked="item.equipped !== false"
+                  type="checkbox"
+                  class="st-checkbox"
+                  title="Item equipado / em uso"
+                  @change="item.equipped = ($event.target as HTMLInputElement).checked"
+                />
+                <span v-else class="inv-dash">—</span>
+              </td>
+              <td class="col-right">
+                <button
+                  type="button"
+                  class="btn-del-sm"
+                  title="Remover item"
+                  @click="removeInventoryItem(item.id)"
+                >
+                  ✕
+                </button>
+              </td>
+            </tr>
+          </tbody>
+          <tfoot>
+            <tr class="inv-footer-row">
+              <td colspan="2" class="inv-footer-label">Espaços Ocupados</td>
+              <td class="col-num inv-footer-val" :class="{ 'text-warn': overloadState.status !== 'normal' }">{{ usedSpaces }}</td>
+              <td class="inv-footer-label text-right" colspan="2">Limite de Espaços</td>
+              <td class="col-right inv-footer-val">{{ carryLimit }}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+
+      <!-- Guia Rápido de Regras & Propriedades (Opcional) -->
+      <div v-if="showPropertiesGuide" class="rules-guide-box">
+        <h3 class="subsection-title">Regras de Inventário, Venenos & Propriedades de Armas (v1.1b)</h3>
+        <ul class="guide-rules-list">
+          <li v-for="(obs, idx) in INVENTORY_RULES.observacoes" :key="idx">{{ obs }}</li>
+          <li><strong>Venenos (Fortitude):</strong> CD 15 (Custo 1), CD 25 (Custo 2), CD 35 (Custo 3), CD 45 (Custo 4). Não removidos por Energia Reversa.</li>
+        </ul>
+        <div class="props-guide-grid">
+          <div v-for="prop in WEAPON_PROPERTIES_GUIDE" :key="prop.nome" class="prop-guide-item">
+            <strong>{{ prop.nome }}:</strong> {{ prop.resumo }}
+          </div>
+        </div>
+      </div>
+
+      <!-- Catálogo de Equipamentos & Itens (v1.1b) -->
+      <div class="talents-catalog-block">
+        <div class="talents-toolbar">
+          <div>
+            <h2 class="section-title">Catálogo de Equipamentos & Itens Especiais</h2>
+            <p class="section-desc">Adicione uniformes, escudos, kits de ferramentas, acessórios, fármacos, misturas, talismãs, itens espirituais ou armas.</p>
+          </div>
+          <div class="talents-controls">
+            <input
+              v-model="inventorySearch"
+              type="text"
+              placeholder="Buscar equipamento ou efeito..."
+              class="field-input-sm talent-search-input"
+            />
+          </div>
+        </div>
+
+        <div class="talent-filter-pills">
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'todos' }" @click="inventoryCatalogFilter = 'todos'">
+            Todos Equipamentos
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'uniforme' }" @click="inventoryCatalogFilter = 'uniforme'">
+            Uniformes ({{ UNIFORM_CATALOG.length }})
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'escudo' }" @click="inventoryCatalogFilter = 'escudo'">
+            Escudos ({{ SHIELD_CATALOG.length }})
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'kit' }" @click="inventoryCatalogFilter = 'kit'">
+            Kits ({{ TOOLKIT_CATALOG.length }})
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'acessorio' }" @click="inventoryCatalogFilter = 'acessorio'">
+            Acessórios
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'farmaco' }" @click="inventoryCatalogFilter = 'farmaco'">
+            Fármacos
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'mistura' }" @click="inventoryCatalogFilter = 'mistura'">
+            Misturas
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'talisma' }" @click="inventoryCatalogFilter = 'talisma'">
+            Talismãs
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'espiritual' }" @click="inventoryCatalogFilter = 'espiritual'">
+            Espirituais
+          </button>
+          <button type="button" class="talent-filter-btn" :class="{ active: inventoryCatalogFilter === 'arma' }" @click="inventoryCatalogFilter = 'arma'">
+            Armas ({{ ALL_WEAPON_CATALOG.length - 1 }})
+          </button>
+        </div>
+
+        <div class="talents-catalog-grid">
+          <div v-for="entry in filteredInventoryCatalog" :key="entry.key" class="talent-catalog-card">
+            <div class="talent-card-header">
+              <div>
+                <h3 class="talent-name">{{ entry.name }}</h3>
+                <div class="talent-badges-row">
+                  <span class="inv-cat-badge" :class="entry.category">
+                    {{ INVENTORY_CATEGORY_LABELS[entry.category] }}
+                  </span>
+                  <span class="inv-meta-chip">Peso: {{ entry.spaces }} esp.</span>
+                  <span class="inv-meta-chip">Custo: {{ entry.cost }}</span>
+                </div>
+              </div>
+
+              <button type="button" class="btn-add-talent" @click="entry.onAdd()">
+                + Adicionar
+              </button>
+            </div>
+            <p class="talent-summary">{{ entry.summary }}</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="tab-nav-row">
+        <button type="button" class="btn-prev" @click="activeTab = 'talentos'">← Talentos</button>
+        <button type="button" class="btn-save" :disabled="isSaving" @click="handleSave">
           {{ isSaving ? 'Salvando…' : 'Finalizar e Salvar Ficha ✓' }}
         </button>
       </div>
@@ -2484,4 +4616,1328 @@ const handleSave = () => {
   font-size: 0.875rem;
 }
 .btn-save:disabled { opacity: 0.6; cursor: not-allowed; }
+
+/* Níveis de Aptidão */
+.aptitudes-block {
+  margin-bottom: 2.25rem;
+  padding-bottom: 2rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.aptitude-total-pill {
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #38bdf8;
+  border-radius: 8px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.aptitudes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.aptitude-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1rem 1.15rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.9rem;
+}
+
+.aptitude-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.aptitude-name {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+  margin-bottom: 0.25rem;
+}
+
+.aptitude-desc {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  line-height: 1.4;
+}
+
+.aptitude-level-badge {
+  background: rgba(147, 51, 234, 0.15);
+  border: 1px solid rgba(147, 51, 234, 0.4);
+  color: #c084fc;
+  font-size: 0.75rem;
+  font-weight: 700;
+  padding: 0.25rem 0.6rem;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.aptitude-levels-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 0.4rem;
+}
+
+.aptitude-lvl-btn {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 6px;
+  padding: 0.45rem 0;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.aptitude-lvl-btn:hover {
+  border-color: #38bdf8;
+  color: var(--color-text-main);
+}
+
+.aptitude-lvl-btn.filled {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+
+.aptitude-lvl-btn.active {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+}
+
+/* Talentos */
+.talents-selected-block {
+  margin-bottom: 2.25rem;
+  padding-bottom: 2rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.selected-talents-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.selected-talent-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 8px;
+  padding: 1rem 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.st-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.st-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.selected-option-pill {
+  font-size: 0.78rem;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 6px;
+  padding: 0.25rem 0.6rem;
+  align-self: flex-start;
+}
+
+.talents-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+}
+
+.talent-search-input {
+  min-width: 280px;
+}
+
+.talent-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1.25rem;
+}
+
+.talent-filter-btn {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 6px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.talent-filter-btn.active {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+}
+
+.talents-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 1rem;
+}
+
+.talent-catalog-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.talent-catalog-card.req-unmet {
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.talent-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.talent-name {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.talent-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.3rem;
+}
+
+.talent-cat-tag {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+}
+
+.talent-cat-tag.geral {
+  background: rgba(56, 189, 248, 0.12);
+  color: #38bdf8;
+}
+
+.talent-cat-tag.origem {
+  background: rgba(168, 85, 247, 0.15);
+  color: #c084fc;
+}
+
+.talent-badge-adepto {
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+}
+
+.talent-badge-repeat {
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+}
+
+.btn-add-talent {
+  background-color: var(--color-accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 0.4rem 0.8rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-add-talent:disabled {
+  background-color: rgba(16, 185, 129, 0.15);
+  color: #6ee7b7;
+  cursor: default;
+}
+
+.prereq-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.prereq-chip {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+}
+
+.prereq-chip.ok {
+  background: rgba(16, 185, 129, 0.12);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+}
+
+.prereq-chip.missing {
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+}
+
+.talent-summary {
+  font-size: 0.84rem;
+  color: var(--color-text-muted);
+  line-height: 1.45;
+}
+
+.talent-choice-box {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: auto;
+  padding-top: 0.35rem;
+}
+
+.choice-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--color-text-subtle);
+  white-space: nowrap;
+}
+
+/* Weapon catalog enhancements */
+.presets-top-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.75rem;
+}
+
+.presets-subhint {
+  font-size: 0.76rem;
+  color: var(--color-text-subtle);
+  margin: 0.15rem 0 0;
+}
+
+.weapon-search-input {
+  min-width: 240px;
+}
+
+.weapon-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.85rem;
+}
+
+.preset-meta-tag {
+  display: inline-block;
+  margin-left: 0.35rem;
+  font-size: 0.7rem;
+  color: var(--color-text-subtle);
+}
+
+.wp-inv-meta {
+  display: flex;
+  gap: 0.45rem;
+  font-size: 0.76rem;
+  color: #38bdf8;
+  margin-bottom: 0.4rem;
+}
+
+/* Inventário */
+.inv-header-actions {
+  display: flex;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.inventory-metrics-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+}
+
+.inv-metric-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.inv-metric-card.sobrecarga {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.inv-metric-card.excedido {
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.inv-metric-lbl {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-subtle);
+}
+
+.inv-metric-val {
+  font-size: 1.2rem;
+  font-weight: 800;
+  color: var(--color-text-main);
+}
+
+.inv-metric-val.grade-val {
+  font-size: 0.96rem;
+  color: #38bdf8;
+}
+
+.inv-metric-sub {
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.inv-cap-bonus-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.inv-cap-extra {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.inv-tiny-input {
+  width: 54px;
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-main);
+  border-radius: 4px;
+  padding: 0.15rem 0.3rem;
+  font-size: 0.76rem;
+  text-align: center;
+}
+
+.overload-banner {
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1.25rem;
+  font-size: 0.85rem;
+}
+
+.overload-banner.sobrecarga {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+}
+
+.overload-banner.excedido {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.active-equip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.65rem 0.9rem;
+  margin-bottom: 1.25rem;
+}
+
+.ae-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--color-text-subtle);
+}
+
+.ae-chip {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  border-radius: 4px;
+  padding: 0.15rem 0.5rem;
+}
+
+.ae-chip.penalty {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.inventory-table-wrap {
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  overflow-x: auto;
+  margin-bottom: 2rem;
+  background-color: var(--color-bg-base);
+}
+
+.inv-table-banner {
+  background: linear-gradient(90deg, rgba(190, 18, 60, 0.35), rgba(88, 28, 135, 0.3));
+  color: #ffffff;
+  font-weight: 800;
+  font-size: 0.9rem;
+  letter-spacing: 0.08em;
+  text-align: center;
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.inventory-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+.inventory-table th,
+.inventory-table td {
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--color-border);
+  vertical-align: middle;
+}
+
+.inventory-table th {
+  background-color: var(--color-bg-surface);
+  color: var(--color-text-subtle);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  text-align: left;
+}
+
+.inventory-table th.col-num,
+.inventory-table td.col-num {
+  text-align: center;
+  width: 90px;
+}
+
+.inventory-table th.col-center,
+.inventory-table td.col-center {
+  text-align: center;
+  width: 75px;
+}
+
+.inventory-table th.col-right,
+.inventory-table td.col-right {
+  text-align: right;
+  width: 70px;
+}
+
+.inv-empty-cell {
+  text-align: center;
+  padding: 1.75rem 1rem !important;
+  color: var(--color-text-subtle);
+  font-style: italic;
+}
+
+.inv-item-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.inv-item-name {
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.inv-item-sub {
+  font-size: 0.76rem;
+  color: var(--color-text-muted);
+  margin-top: 0.2rem;
+  line-height: 1.35;
+}
+
+.inv-cat-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.12rem 0.45rem;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.15);
+  color: #cbd5e1;
+}
+
+.inv-cat-badge.arma {
+  background: rgba(225, 29, 72, 0.16);
+  color: #fda4af;
+}
+
+.inv-cat-badge.uniforme {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+}
+
+.inv-cat-badge.escudo {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+}
+
+.inv-cat-badge.kit {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fcd34d;
+}
+
+.inv-cat-badge.acessorio {
+  background: rgba(168, 85, 247, 0.16);
+  color: #d8b4fe;
+}
+
+.inv-cat-badge.farmaco {
+  background: rgba(16, 185, 129, 0.15);
+  color: #6ee7b7;
+}
+
+.inv-cat-badge.mistura {
+  background: rgba(234, 179, 8, 0.15);
+  color: #fde047;
+}
+
+.inv-cat-badge.talisma {
+  background: rgba(249, 115, 22, 0.15);
+  color: #fdba74;
+}
+
+.inv-cat-badge.espiritual {
+  background: rgba(99, 102, 241, 0.18);
+  color: #a5b4fc;
+}
+
+.inv-cell-input {
+  width: 64px;
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-main);
+  border-radius: 4px;
+  padding: 0.28rem 0.35rem;
+  font-size: 0.82rem;
+  text-align: center;
+}
+
+.inv-dash {
+  color: var(--color-text-subtle);
+}
+
+.inv-footer-row {
+  background-color: var(--color-bg-surface);
+}
+
+.inv-footer-label {
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-subtle);
+}
+
+.inv-footer-val {
+  font-size: 1.05rem;
+  font-weight: 800;
+  color: #38bdf8;
+}
+
+.inv-footer-val.text-warn {
+  color: #fbbf24;
+}
+
+.inv-meta-chip {
+  font-size: 0.7rem;
+  color: var(--color-text-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 0.1rem 0.4rem;
+}
+
+.rules-guide-box {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 1.25rem;
+  margin-bottom: 2rem;
+}
+
+.guide-rules-list {
+  margin: 0 0 1rem 1.15rem;
+  font-size: 0.82rem;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+}
+
+.props-guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 0.65rem;
+}
+
+.prop-guide-item {
+  font-size: 0.77rem;
+  color: var(--color-text-muted);
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.5rem 0.65rem;
+  line-height: 1.35;
+}
+
+/* Aptidões Amaldiçoadas (Catálogo & Progressão) */
+.aptitude-budget-pills {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.35rem;
+}
+
+.aptitude-total-pill.over-budget {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fbbf24;
+}
+
+.aptitude-sub-pill {
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+}
+
+.aptitude-title-line {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.25rem;
+}
+
+.aptitude-title-line .aptitude-name {
+  margin-bottom: 0;
+}
+
+.aptitude-sigla-chip {
+  font-size: 0.7rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
+  border-radius: 4px;
+  padding: 0.12rem 0.4rem;
+}
+
+.apt-passive-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 1rem;
+  padding: 0.65rem 0.9rem;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  border-radius: 8px;
+}
+
+.apt-passive-lbl {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #6ee7b7;
+}
+
+.apt-passive-chip {
+  font-size: 0.78rem;
+  font-weight: 600;
+  background: var(--color-bg-base);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: var(--color-text-main);
+  padding: 0.18rem 0.55rem;
+  border-radius: 5px;
+}
+
+.aptitude-abilities-block {
+  margin-bottom: 2.25rem;
+  padding-bottom: 2rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.selected-aptitudes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 0.9rem;
+  margin-bottom: 1.5rem;
+}
+
+.selected-aptitude-card {
+  background-color: var(--color-bg-base);
+  border: 1px solid rgba(147, 51, 234, 0.35);
+  border-radius: 8px;
+  padding: 0.9rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.apt-cat-tag {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.15rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid transparent;
+}
+
+.apt-cat-tag.aura {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.apt-cat-tag.controle_leitura {
+  background: rgba(168, 85, 247, 0.15);
+  color: #d8b4fe;
+  border-color: rgba(168, 85, 247, 0.35);
+}
+
+.apt-cat-tag.dominio {
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.apt-cat-tag.barreira {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.apt-cat-tag.energia_reversa {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.apt-cat-tag.especial {
+  background: rgba(236, 72, 153, 0.15);
+  color: #f9a8d4;
+  border-color: rgba(236, 72, 153, 0.35);
+}
+
+.apt-meta-badge {
+  font-size: 0.7rem;
+  color: var(--color-text-muted);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  padding: 0.14rem 0.42rem;
+}
+
+.apt-cost-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 4px;
+  padding: 0.14rem 0.42rem;
+}
+
+.apt-live-metric-pill {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #bae6fd;
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(14, 165, 233, 0.3);
+  border-radius: 5px;
+  padding: 0.28rem 0.55rem;
+}
+
+.domain-rules-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 0.85rem;
+}
+
+.domain-rule-card {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+}
+
+.domain-rule-card h4 {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+  margin: 0 0 0.5rem 0;
+}
+
+.domain-rule-card .guide-rules-list {
+  margin-bottom: 0;
+}
+
+.exaustao-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.exaustao-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  padding: 0.35rem 0.6rem;
+}
+
+.exaustao-row strong {
+  color: #fca5a5;
+}
+
+/* Habilidades de Especialização */
+.spec-abilities-hero {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  padding: 1.15rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+
+.spec-hero-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.spec-hero-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.spec-level-pill {
+  background: rgba(168, 85, 247, 0.14);
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  color: #d8b4fe;
+  border-radius: 8px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.85rem;
+  white-space: nowrap;
+}
+
+.spec-config-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--color-border);
+}
+
+.spec-config-field {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.spec-selected-panel {
+  margin-bottom: 2rem;
+  padding-bottom: 1.75rem;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.spec-selected-card {
+  border-color: rgba(168, 85, 247, 0.42);
+}
+
+.spec-origin-tag {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.14rem 0.48rem;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.spec-origin-tag.lutador { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+.spec-origin-tag.especialista_combate { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+.spec-origin-tag.especialista_tecnica { background: rgba(168, 85, 247, 0.15); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.35); }
+.spec-origin-tag.controlador { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); }
+.spec-origin-tag.suporte { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); }
+.spec-origin-tag.restringido { background: rgba(236, 72, 153, 0.15); color: #f9a8d4; border-color: rgba(236, 72, 153, 0.35); }
+
+.spec-lvl-chip {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+  border-radius: 4px;
+  padding: 0.14rem 0.45rem;
+}
+
+.spec-lvl-chip.unlocked {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.spec-blocks-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.spec-block-section {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.spec-block-section.is-active-spec {
+  border-color: rgba(56, 189, 248, 0.55);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.15);
+}
+
+.spec-block-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 1.1rem 1.25rem;
+  background: linear-gradient(90deg, rgba(30, 41, 59, 0.85), rgba(15, 23, 42, 0.6));
+  border-bottom: 1px solid var(--color-border);
+}
+
+.spec-block-section.is-active-spec .spec-block-header {
+  background: linear-gradient(90deg, rgba(14, 165, 233, 0.18), rgba(88, 28, 135, 0.16));
+}
+
+.spec-block-title-col {
+  flex: 1;
+  min-width: 260px;
+}
+
+.spec-block-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+  margin-bottom: 0.35rem;
+}
+
+.spec-block-title {
+  font-size: 1.15rem;
+  font-weight: 800;
+  color: var(--color-text-main);
+  margin: 0;
+}
+
+.spec-active-badge {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.15);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 5px;
+  padding: 0.16rem 0.55rem;
+}
+
+.spec-count-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  padding: 0.16rem 0.55rem;
+}
+
+.spec-block-focus {
+  font-size: 0.84rem;
+  color: var(--color-text-muted);
+  margin: 0 0 0.25rem 0;
+  line-height: 1.4;
+}
+
+.spec-block-examples {
+  font-size: 0.76rem;
+  color: var(--color-text-subtle);
+  margin: 0;
+}
+
+.spec-block-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.btn-sm-spec {
+  padding: 0.4rem 0.75rem;
+  font-size: 0.78rem;
+}
+
+.spec-base-panel {
+  padding: 1.1rem 1.25rem;
+  background-color: rgba(15, 23, 42, 0.45);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.spec-char-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.65rem;
+  margin-bottom: 0.85rem;
+}
+
+.spec-char-item {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.5rem 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+}
+
+.spec-char-lbl {
+  font-size: 0.68rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-subtle);
+}
+
+.spec-char-val {
+  font-size: 0.8rem;
+  color: var(--color-text-main);
+  line-height: 1.35;
+}
+
+.spec-progression-note {
+  font-size: 0.8rem;
+  color: #bae6fd;
+  background: rgba(14, 165, 233, 0.08);
+  border: 1px solid rgba(14, 165, 233, 0.25);
+  border-radius: 6px;
+  padding: 0.5rem 0.75rem;
+  margin: 0 0 1rem 0;
+}
+
+.spec-subpanel-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+  margin: 0 0 0.6rem 0;
+}
+
+.spec-base-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 0.75rem;
+}
+
+.spec-base-card {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  padding: 0.75rem 0.9rem;
+}
+
+.spec-base-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+
+.spec-base-name {
+  font-weight: 700;
+  font-size: 0.88rem;
+  color: var(--color-text-main);
+}
+
+.spec-base-tags {
+  display: flex;
+  gap: 0.3rem;
+  align-items: center;
+}
+
+.spec-base-desc {
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  line-height: 1.42;
+  margin: 0;
+}
+
+.spec-suboptions-wrap {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.45rem;
+  margin-top: 0.6rem;
+}
+
+.spec-suboption-item {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  padding: 0.45rem 0.6rem;
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  line-height: 1.35;
+}
+
+.spec-suboption-item.clickable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.spec-suboption-item.clickable:hover {
+  border-color: #38bdf8;
+}
+
+.spec-suboption-item.chosen {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.spec-subopt-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--color-text-main);
+}
+
+.spec-subopt-check {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #6ee7b7;
+}
+
+.spec-choice-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  margin-top: 1rem;
+}
+
+.spec-choice-group-box {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  padding: 0.75rem 0.9rem;
+}
+
+.spec-cg-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.35rem;
+}
+
+.spec-block-body {
+  padding: 1.15rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+}
+
+.spec-level-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.spec-tier-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px dashed var(--color-border);
+  padding-bottom: 0.35rem;
+}
+
+.spec-tier-badge {
+  font-size: 0.82rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #7dd3fc;
+}
+
+.spec-tier-count {
+  font-size: 0.74rem;
+  color: var(--color-text-subtle);
+}
+
+.spec-ability-card.is-selected-card {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.04);
+}
 </style>

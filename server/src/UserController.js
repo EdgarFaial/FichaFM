@@ -1,5 +1,6 @@
 const express = require('express');
-const { randomUUID } = require('crypto');
+const crypto = require('crypto');
+const { randomUUID } = crypto;
 
 class UserController {
     constructor(UserService, JwtService) {
@@ -13,6 +14,7 @@ class UserController {
         this.router.post("/register", this.registrar.bind(this));
         this.router.post("/login", this.login.bind(this));
         this.router.post("/google-login", this.googleLogin.bind(this));
+        this.router.get("/auth/google/url", this.googleAuthUrl.bind(this));
         this.router.get("/validate", this.JwtService.validar.bind(this.JwtService), this.validarToken.bind(this));
 
         // ---------- CRUD de Fichas (CharacterSheet) ----------
@@ -24,13 +26,217 @@ class UserController {
         this.router.delete("/fichas/:fichaId",     auth, this.removerFicha.bind(this));
     }
 
+    _resolveRedirectUri(req) {
+        const requested = typeof req.query?.redirectUri === 'string' ? req.query.redirectUri.trim() : '';
+        if (requested) {
+            try {
+                const parsed = new URL(requested);
+                const appHost = process.env.APP_URL ? new URL(process.env.APP_URL).hostname : null;
+                const isAllowedHost =
+                    parsed.hostname === 'localhost' ||
+                    parsed.hostname === '127.0.0.1' ||
+                    parsed.hostname.endsWith('.run.app') ||
+                    (appHost && parsed.hostname === appHost);
+                if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && isAllowedHost) {
+                    return `${parsed.origin}/auth/callback`;
+                }
+            } catch {
+                // fallback below
+            }
+        }
+        if (process.env.APP_URL) {
+            return `${process.env.APP_URL.replace(/\/+$/, '')}/auth/callback`;
+        }
+        const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+        return `${proto}://${req.get('host')}/auth/callback`;
+    }
+
+    _signOAuthState(payloadObj) {
+        const secret = this.JwtService?.chave || process.env.SECRET_KEY || 'senha';
+        const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
+        const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+        return `${payload}.${sig}`;
+    }
+
+    _verifyOAuthState(state) {
+        if (!state || typeof state !== 'string' || !state.includes('.')) return null;
+        const [payload, sig] = state.split('.');
+        const secret = this.JwtService?.chave || process.env.SECRET_KEY || 'senha';
+        const expected = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+        if (sig.length !== expected.length) return null;
+        if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+        try {
+            const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+            if (!parsed || typeof parsed.redirectUri !== 'string') return null;
+            return parsed;
+        } catch {
+            return null;
+        }
+    }
+
+    _renderCallbackHtml(payload) {
+        const serialized = JSON.stringify(payload).replace(/</g, '\\u003c');
+        const isSuccess = payload.type === 'OAUTH_AUTH_SUCCESS';
+        return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Autenticação Google - Ficha FM</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+    .box { text-align: center; padding: 2rem; max-width: 380px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <p>${isSuccess ? 'Autenticação realizada com sucesso! Esta janela será fechada.' : 'Não foi possível concluir o login com o Google.'}</p>
+  </div>
+  <script>
+    (function () {
+      var data = ${serialized};
+      if (window.opener) {
+        window.opener.postMessage(data, '*');
+        window.close();
+      } else if (data.type === 'OAUTH_AUTH_SUCCESS' && data.token) {
+        localStorage.setItem('ficha_token', data.token);
+        localStorage.setItem('ficha_user_email', data.email);
+        window.location.href = '/';
+      } else {
+        window.location.href = '/';
+      }
+    })();
+  </script>
+</body>
+</html>`;
+    }
+
+    async googleAuthUrl(req, resp) {
+        const clientId = process.env.GOOGLE_CLIENT_ID;
+        const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+        const redirectUri = this._resolveRedirectUri(req);
+
+        if (!clientId || !clientSecret) {
+            return resp.status(200).json({
+                configured: false,
+                redirectUri
+            });
+        }
+
+        const state = this._signOAuthState({
+            redirectUri,
+            nonce: randomUUID(),
+            ts: Date.now()
+        });
+
+        const params = new URLSearchParams({
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: 'openid email profile',
+            access_type: 'online',
+            prompt: 'select_account',
+            state
+        });
+
+        return resp.status(200).json({
+            configured: true,
+            url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`,
+            redirectUri
+        });
+    }
+
+    async googleCallback(req, resp) {
+        const { code, state, error } = req.query;
+
+        if (error) {
+            return resp.status(200).send(this._renderCallbackHtml({
+                type: 'OAUTH_AUTH_ERROR',
+                error: String(error)
+            }));
+        }
+
+        if (!code || typeof code !== 'string') {
+            return resp.status(400).send(this._renderCallbackHtml({
+                type: 'OAUTH_AUTH_ERROR',
+                error: 'Código de autorização não informado pelo Google.'
+            }));
+        }
+
+        const clientId = process.env.GOOGLE_CLIENT_ID;
+        const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
+        if (!clientId || !clientSecret) {
+            return resp.status(500).send(this._renderCallbackHtml({
+                type: 'OAUTH_AUTH_ERROR',
+                error: 'Credenciais do Google OAuth não configuradas no servidor.'
+            }));
+        }
+
+        const verifiedState = this._verifyOAuthState(state);
+        if (!verifiedState) {
+            return resp.status(400).send(this._renderCallbackHtml({
+                type: 'OAUTH_AUTH_ERROR',
+                error: 'Estado OAuth inválido ou expirado.'
+            }));
+        }
+
+        try {
+            const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                    code,
+                    client_id: clientId,
+                    client_secret: clientSecret,
+                    redirect_uri: verifiedState.redirectUri,
+                    grant_type: 'authorization_code'
+                })
+            });
+
+            const tokenData = await tokenRes.json();
+            if (!tokenRes.ok || !tokenData.access_token) {
+                const errMsg = tokenData.error_description || tokenData.error || 'Falha ao trocar código com o Google.';
+                return resp.status(400).send(this._renderCallbackHtml({
+                    type: 'OAUTH_AUTH_ERROR',
+                    error: errMsg
+                }));
+            }
+
+            const profileRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+                headers: { Authorization: `Bearer ${tokenData.access_token}` }
+            });
+            const profile = await profileRes.json();
+            if (!profileRes.ok || !profile?.email) {
+                return resp.status(400).send(this._renderCallbackHtml({
+                    type: 'OAUTH_AUTH_ERROR',
+                    error: 'Não foi possível obter o e-mail da conta Google.'
+                }));
+            }
+
+            const user = await this.UserService.ensureOAuthUser(profile.id || 'google-user', profile.email);
+            const token = this.JwtService.criarToken(user.email, user._id);
+
+            return resp.status(200).send(this._renderCallbackHtml({
+                type: 'OAUTH_AUTH_SUCCESS',
+                email: user.email,
+                token
+            }));
+        } catch (e) {
+            console.error('Erro no callback Google OAuth:', e);
+            return resp.status(500).send(this._renderCallbackHtml({
+                type: 'OAUTH_AUTH_ERROR',
+                error: 'Erro interno durante a autenticação com o Google.'
+            }));
+        }
+    }
+
     // ---------- Auth (inalterado) ----------
     async googleLogin(req, resp) {
         const email = req.body.email;
         if (!email) return resp.status(400).json({ message: "E-mail do Google não informado" });
         try {
-            const token = this.JwtService.criarToken(email, req.body.googleId || 'google-user');
-            return resp.status(200).json({ email, token });
+            const user = await this.UserService.ensureOAuthUser(req.body.googleId || 'google-user', email);
+            const token = this.JwtService.criarToken(user.email, user._id);
+            return resp.status(200).json({ email: user.email, token });
         } catch (e) {
             return resp.status(500).json({ message: "Erro ao autenticar com Google: " + e.message });
         }

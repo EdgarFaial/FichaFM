@@ -23,13 +23,27 @@ const toggleMode = (newMode: 'login' | 'register') => {
   successMessage.value = '';
 };
 
+const googleRedirectUri = ref(`${window.location.origin}/auth/callback`);
+
 // Message listener for Google OAuth popup
 const handleOAuthMessage = (event: MessageEvent) => {
+  const origin = event.origin;
+  if (
+    origin &&
+    origin !== window.location.origin &&
+    !origin.endsWith('.run.app') &&
+    !origin.includes('localhost')
+  ) {
+    return;
+  }
+
   if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
     const { token, email: userEmail } = event.data;
     if (token) {
       localStorage.setItem('ficha_token', token);
       localStorage.setItem('ficha_user_email', userEmail);
+      showGoogleConfigModal.value = false;
+      errorMessage.value = '';
       successMessage.value = 'Autenticado com Google com sucesso!';
       setTimeout(() => {
         emit('login-success', userEmail);
@@ -105,8 +119,12 @@ const handleGoogleLogin = async () => {
 
   try {
     const redirectUri = `${window.location.origin}/auth/callback`;
+    googleRedirectUri.value = redirectUri;
     const response = await fetch(`/api/auth/google/url?redirectUri=${encodeURIComponent(redirectUri)}`);
     const data = await response.json().catch(() => ({}));
+    if (data.redirectUri) {
+      googleRedirectUri.value = data.redirectUri;
+    }
 
     if (data.configured && data.url) {
       const authWindow = window.open(
@@ -325,6 +343,12 @@ const handleDemoAccess = () => {
           <li><code>GOOGLE_CLIENT_ID</code></li>
           <li><code>GOOGLE_CLIENT_SECRET</code></li>
         </ul>
+        <p class="modal-dialog-text">
+          E autorize esta URL de redirecionamento no Google Cloud Console:
+        </p>
+        <p class="modal-dialog-text">
+          <code>{{ googleRedirectUri }}</code>
+        </p>
         <p class="modal-dialog-text">
           Como você passará as variáveis depois, você pode clicar abaixo para testar o fluxo completo de entrada agora mesmo com uma conta de teste do Google:
         </p>

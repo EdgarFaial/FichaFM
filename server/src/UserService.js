@@ -1,4 +1,31 @@
+const mongoose = require('mongoose');
+const { randomUUID } = require('crypto');
 const User = require('./user');
+
+// In-memory store used automatically when MongoDB is offline
+const memoryUsersById = new Map();
+const memoryUserIdByEmail = new Map();
+
+function isDbConnected() {
+    return mongoose.connection.readyState === 1;
+}
+
+function getOrCreateMemoryUser(userId, email = 'usuario@local') {
+    let user = memoryUsersById.get(userId);
+    if (!user) {
+        user = {
+            _id: userId,
+            email,
+            password: '',
+            fichas: []
+        };
+        memoryUsersById.set(userId, user);
+        if (email) {
+            memoryUserIdByEmail.set(email, userId);
+        }
+    }
+    return user;
+}
 
 class userService {
     constructor(BcriptService) {
@@ -6,6 +33,18 @@ class userService {
     }
 
     async login(password, email) {
+        if (!isDbConnected()) {
+            const userId = memoryUserIdByEmail.get(email);
+            const user = userId ? memoryUsersById.get(userId) : null;
+            if (!user) throw new Error("Usuário ou senha inválidos");
+
+            const isMatch = this.BcriptService.isEqual(password, user.password);
+            if (!isMatch) {
+                throw new Error("Usuário ou senha inválidos");
+            }
+            return user;
+        }
+
         const user = await User.findOne({ email: email });
         if (!user) throw new Error("Usuário ou senha inválidos");
 
@@ -18,7 +57,24 @@ class userService {
 
     async save(userData) {
         const { email, password } = userData;
-        
+
+        if (!isDbConnected()) {
+            if (memoryUserIdByEmail.has(email)) {
+                throw new Error("Email já cadastrado");
+            }
+            const hashedPassword = this.BcriptService.criptografar(password);
+            const _id = randomUUID();
+            const user = {
+                _id,
+                email,
+                password: hashedPassword,
+                fichas: []
+            };
+            memoryUsersById.set(_id, user);
+            memoryUserIdByEmail.set(email, _id);
+            return user;
+        }
+
         // Check if user already exists
         const existingUser = await User.findOne({ email });
         if (existingUser) {
@@ -34,11 +90,37 @@ class userService {
         return await user.save();
     }
 
+    async ensureOAuthUser(userId, email) {
+        if (!isDbConnected()) {
+            const existingId = memoryUserIdByEmail.get(email);
+            if (existingId) return memoryUsersById.get(existingId);
+            return getOrCreateMemoryUser(userId, email);
+        }
+        let user = await User.findOne({ email });
+        if (!user) {
+            user = new User({
+                email,
+                password: this.BcriptService.criptografar(randomUUID()),
+                fichas: []
+            });
+            await user.save();
+        }
+        return user;
+    }
+
     async getById(id) {
+        if (!isDbConnected()) {
+            return memoryUsersById.get(id) || null;
+        }
         return await User.findOne({ _id: id });
     }
-/** Retorna todas as fichas do usuário */
+
+    /** Retorna todas as fichas do usuário */
     async listarFichas(userId) {
+        if (!isDbConnected()) {
+            const user = getOrCreateMemoryUser(userId);
+            return user.fichas || [];
+        }
         const user = await User.findById(userId).lean();
         if (!user) throw new Error("Usuário não encontrado");
         return user.fichas || [];
@@ -46,6 +128,11 @@ class userService {
 
     /** Busca uma ficha específica pelo id */
     async buscarFicha(userId, fichaId) {
+        if (!isDbConnected()) {
+            const user = memoryUsersById.get(userId);
+            if (!user) return null;
+            return (user.fichas || []).find(f => f.id === fichaId) || null;
+        }
         const user = await User.findById(userId).lean();
         if (!user) return null;
         return (user.fichas || []).find(f => f.id === fichaId) || null;
@@ -53,6 +140,11 @@ class userService {
 
     /** Adiciona uma nova ficha */
     async adicionarFicha(userId, ficha) {
+        if (!isDbConnected()) {
+            const user = getOrCreateMemoryUser(userId);
+            user.fichas.push(ficha);
+            return ficha;
+        }
         const user = await User.findByIdAndUpdate(
             userId,
             { $push: { fichas: ficha } },
@@ -64,6 +156,25 @@ class userService {
 
     /** Atualiza uma ficha, preservando id/userId/createdAt */
     async atualizarFicha(userId, fichaId, dados) {
+        if (!isDbConnected()) {
+            const user = memoryUsersById.get(userId);
+            if (!user) return null;
+            const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
+            if (idx === -1) return null;
+
+            const atual = user.fichas[idx];
+            const atualizada = {
+                ...atual,
+                ...dados,
+                id: fichaId,
+                userId: atual.userId,
+                createdAt: atual.createdAt,
+                updatedAt: new Date().toISOString()
+            };
+            user.fichas[idx] = atualizada;
+            return atualizada;
+        }
+
         const user = await User.findById(userId);
         if (!user) return null;
 
@@ -88,6 +199,15 @@ class userService {
 
     /** Remove uma ficha */
     async removerFicha(userId, fichaId) {
+        if (!isDbConnected()) {
+            const user = memoryUsersById.get(userId);
+            if (!user) return null;
+            const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
+            if (idx === -1) return null;
+            user.fichas.splice(idx, 1);
+            return true;
+        }
+
         const user = await User.findById(userId);
         if (!user) return null;
 

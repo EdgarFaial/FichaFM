@@ -37,6 +37,8 @@ const userController = new UserController(userService, jwtService);
 // API routes
 app.use('/api', userController.router);
 
+// OAuth callback routes (handle trailing slash variations)
+app.get(['/auth/callback', '/auth/callback/'], userController.googleCallback.bind(userController));
 
 // Serve static frontend assets
 const clientDistPath = path.join(__dirname, '../client/dist');
@@ -55,7 +57,7 @@ app.use((err, req, res, next) => {
 });
 
 // SPA fallback
-app.get('/*splat', (req, res) => {
+app.get('*', (req, res) => {
     const indexPath = path.join(clientDistPath, 'index.html');
     if (fs.existsSync(indexPath)) {
         res.sendFile(indexPath);

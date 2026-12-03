@@ -23,8 +23,9 @@ export interface Technique {
 
 export interface Weapon {
   id: string;
+  catalogId?: string;
   name: string;
-  category: string; // 'Simples' | 'Marcial' | 'Amaldiçoada' | 'Desarmado' | 'Fogo'
+  category: string; // 'Simples' | 'Complexa' | 'Marcial' | 'Amaldiçoada' | 'Desarmado' | 'Fogo'
   attackAttribute: AttributeName; // 'forca' | 'destreza'
   isTrained: boolean;
   attackOtherBonus?: number;
@@ -36,6 +37,40 @@ export interface Weapon {
   range: string; // Ex: 'Corpo a corpo (1,5m)', '9m', '18m'
   properties?: string; // Ex: 'Ágil, Versátil'
   description?: string;
+  spaces?: number; // Peso em espaços no inventário
+  cost?: number; // Preço / Custo (0 a 4)
+  quantity?: number; // Quantidade no inventário (padrão 1)
+  equipped?: boolean; // Se está equipada/empunhada
+  group?: string;
+}
+
+export type InventoryItemCategory =
+  | 'uniforme'
+  | 'escudo'
+  | 'kit'
+  | 'acessorio'
+  | 'espiritual'
+  | 'farmaco'
+  | 'mistura'
+  | 'talisma'
+  | 'outro';
+
+export interface InventoryItem {
+  id: string;
+  catalogId?: string;
+  name: string;
+  category: InventoryItemCategory;
+  quantity: number;
+  spaces: number; // Peso em espaços por unidade
+  cost: number; // Preço / Custo (0 a 4)
+  equipped?: boolean;
+  summary?: string;
+  notes?: string;
+  defenseBonus?: number;
+  rdBonus?: number;
+  dexPenalty?: number;
+  maxHpBonus?: number;
+  cdBonus?: number;
 }
 
 export interface SavingThrowConfig {
@@ -52,6 +87,91 @@ export interface BindingVow {
   name: string;
   restriction: string;
   benefit: string;
+}
+
+export type AptitudeCategoryKey =
+  | 'aura'
+  | 'controleLeitura'
+  | 'barreira'
+  | 'dominio'
+  | 'energiaReversa';
+
+export interface AptitudeLevels {
+  aura: number;
+  controleLeitura: number;
+  barreira: number;
+  dominio: number;
+  energiaReversa: number;
+}
+
+export const DEFAULT_APTITUDE_LEVELS: AptitudeLevels = {
+  aura: 0,
+  controleLeitura: 0,
+  barreira: 0,
+  dominio: 0,
+  energiaReversa: 0
+};
+
+export type AptitudeAbilityCategory =
+  | 'aura'
+  | 'controle_leitura'
+  | 'dominio'
+  | 'barreira'
+  | 'energia_reversa'
+  | 'especial';
+
+export interface SelectedAptitude {
+  instanceId: string;
+  aptitudeId: string;
+  name: string;
+  category: AptitudeAbilityCategory;
+  summary: string;
+  selectedOption?: string;
+  notes?: string;
+}
+
+export type SpecializationId =
+  | 'lutador'
+  | 'especialista_combate'
+  | 'especialista_tecnica'
+  | 'controlador'
+  | 'suporte'
+  | 'restringido';
+
+export interface SelectedSpecializationAbility {
+  instanceId: string;
+  abilityId: string;
+  name: string;
+  specializationId: SpecializationId;
+  minLevel: number;
+  description: string;
+  selectedOption?: string;
+  isReplacedWithTalent?: boolean;
+  page?: number;
+  notes?: string;
+}
+
+export interface SpecializationChoices {
+  keyAttribute?: AttributeName;
+  maneuvers?: string[];
+  combatStyles?: string[];
+  postures?: string[];
+  foundationChanges?: string[];
+  cursedFocus?: string;
+  apogeu?: string;
+  controllerImprovements?: string[];
+  advancedSupports?: string[];
+  heavenlyGifts?: string[];
+}
+
+export interface SelectedTalent {
+  instanceId: string;
+  talentId: string;
+  name: string;
+  category: 'geral' | 'origem';
+  summary: string;
+  selectedOption?: string;
+  notes?: string;
 }
 
 export interface PersonalInfo {
@@ -111,9 +231,54 @@ export interface CharacterSheet {
   skills: Skill[];
   techniques: Technique[];
   bindingVows: BindingVow[];
+  aptitudes?: AptitudeLevels;
+  selectedAptitudes?: SelectedAptitude[];
+  specializationAbilities?: SelectedSpecializationAbility[];
+  specializationChoices?: SpecializationChoices;
+  talents?: SelectedTalent[];
   savingThrows?: SavingThrowsMap;
   weapons?: Weapon[];
+  inventory?: InventoryItem[];
+  inventoryCapacityBonus?: number;
 }
+
+export const OFFICIAL_APTITUDES: {
+  key: AptitudeCategoryKey;
+  name: string;
+  description: string;
+  maxLevel: number;
+}[] = [
+  {
+    key: 'aura',
+    name: 'Aura',
+    description: 'Manipulação e alteração das propriedades da energia amaldiçoada ao redor do corpo.',
+    maxLevel: 5
+  },
+  {
+    key: 'controleLeitura',
+    name: 'Controle e Leitura',
+    description: 'Eficiência no fluxo bruto de energia, precisão técnica e leitura de rastros e auras.',
+    maxLevel: 5
+  },
+  {
+    key: 'barreira',
+    name: 'Barreira',
+    description: 'Criação de cortinas, estruturas espaciais restritivas, proteção e barreiras defensivas.',
+    maxLevel: 5
+  },
+  {
+    key: 'dominio',
+    name: 'Domínio',
+    description: 'Manifestação do espaço inato, amplificação e Expansão de Domínio.',
+    maxLevel: 5
+  },
+  {
+    key: 'energiaReversa',
+    name: 'Energia Reversa',
+    description: 'Conversão de energia amaldiçoada negativa em positiva para regeneração e cura.',
+    maxLevel: 5
+  }
+];
 
 // 20 Perícias Oficiais (Livro de Regras v2.5.2, p. 284)
 export const OFFICIAL_SKILLS: { name: string; attribute: AttributeName; requiresTraining?: boolean }[] = [
@@ -129,7 +294,10 @@ export const OFFICIAL_SKILLS: { name: string; attribute: AttributeName; requires
   { name: 'Investigação', attribute: 'inteligencia' },
   { name: 'Medicina', attribute: 'sabedoria', requiresTraining: true },
   { name: 'Ocultismo', attribute: 'sabedoria' },
-  { name: 'Ofício', attribute: 'inteligencia', requiresTraining: true },
+  { name: 'Ofício (Alquimista)', attribute: 'inteligencia', requiresTraining: true },
+  { name: 'Ofício (Artesão)', attribute: 'inteligencia', requiresTraining: true },
+  { name: 'Ofício (Canalisador)', attribute: 'inteligencia', requiresTraining: true },
+  { name: 'Ofício (Ferreiro)', attribute: 'inteligencia', requiresTraining: true },
   { name: 'Percepção', attribute: 'sabedoria' },
   { name: 'Performance', attribute: 'presenca' },
   { name: 'Persuasão', attribute: 'presenca' },
