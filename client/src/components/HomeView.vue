@@ -1,13 +1,40 @@
 <script setup lang="ts">
+import { computed } from 'vue';
+import type { CharacterSheet } from '../types/character';
 import bannerImage from '@/assets/images/feiticeiros_maldicoes_banner_1793369707340.jpg';
 
-defineProps<{
+const props = defineProps<{
   userEmail: string | null;
+  characters: CharacterSheet[];
+  loading?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'navigate', view: 'home' | 'login' | 'dashboard'): void;
+  (e: 'open-character', sheet: CharacterSheet): void;
+  (e: 'new-character'): void;
 }>();
+
+const recentCharacters = computed(() => {
+  return [...props.characters]
+    .sort((a, b) => {
+      const dateA = new Date(a.updatedAt || a.createdAt || 0).getTime();
+      const dateB = new Date(b.updatedAt || b.createdAt || 0).getTime();
+      return dateB - dateA;
+    })
+    .slice(0, 6);
+});
+
+const formatUpdatedAt = (iso?: string) => {
+  if (!iso) return 'Recente';
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return 'Recente';
+  return parsed.toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+};
 </script>
 
 <template>
@@ -30,8 +57,8 @@ const emit = defineEmits<{
           >
             {{ userEmail ? 'Acessar Minhas Fichas' : 'Entrar / Criar Conta' }}
           </button>
-          <a href="#recursos" class="cta-secondary">
-            Ver Recursos
+          <a href="#fichas-recentes" class="cta-secondary">
+            Fichas Recentes
           </a>
         </div>
       </div>
@@ -46,46 +73,109 @@ const emit = defineEmits<{
       </div>
     </section>
 
-    <!-- Highlights Section -->
-    <section id="recursos" class="features-section">
-      <div class="section-header">
-        <h2 class="section-title">Construído para o Sistema Feiticeiros & Maldições</h2>
-        <p class="section-subtitle">
-          Inspirado na experiência ágil do CRIS de Ordem Paranormal, adaptado para as mecânicas de Jujutsu.
-        </p>
+    <!-- Recent Sheets Section -->
+    <section id="fichas-recentes" class="recent-sheets-section">
+      <div class="section-header recent-header">
+        <div>
+          <h2 class="section-title">Fichas Recentes</h2>
+          <p class="section-subtitle">
+            Retome rapidamente seus últimos personagens atualizados no sistema.
+          </p>
+        </div>
+
+        <button
+          v-if="userEmail && recentCharacters.length > 0"
+          type="button"
+          class="cta-secondary btn-view-all"
+          @click="emit('navigate', 'dashboard')"
+        >
+          Ver Todas ({{ characters.length }})
+        </button>
       </div>
 
-      <div class="features-grid">
-        <article class="feature-card">
-          <div class="feature-icon">⚡</div>
-          <h3 class="feature-title">Automação de Vida e Energia</h3>
-          <p class="feature-text">
-            Cálculo automático de Pontos de Vida (PV), Energia Amaldiçoada (PE), Defesa e limites por nível e atributos.
-          </p>
-        </article>
+      <div v-if="!userEmail" class="recent-empty-box">
+        <p class="recent-empty-title">Entre na sua conta para ver suas fichas recentes</p>
+        <p class="recent-empty-text">
+          Suas fichas salvas aparecerão aqui automaticamente para acesso rápido.
+        </p>
+        <button type="button" class="cta-primary" @click="emit('navigate', 'login')">
+          Entrar / Criar Conta
+        </button>
+      </div>
 
-        <article class="feature-card">
-          <div class="feature-icon">⚔️</div>
-          <h3 class="feature-title">Origens & Especializações</h3>
-          <p class="feature-text">
-            Suporte a todas as origens, trilhas de especialização e o arquétipo Restringido com progressão de habilidades.
-          </p>
-        </article>
+      <div v-else-if="loading && recentCharacters.length === 0" class="recent-empty-box">
+        <p class="recent-empty-title">Carregando fichas recentes…</p>
+      </div>
 
-        <article class="feature-card">
-          <div class="feature-icon">📜</div>
-          <h3 class="feature-title">Técnicas e Votos Vinculativos</h3>
-          <p class="feature-text">
-            Registre suas técnicas inatas, habilidades herdadas, feitiços e pactos com bônus e restrições automáticas.
-          </p>
-        </article>
+      <div v-else-if="recentCharacters.length === 0" class="recent-empty-box">
+        <p class="recent-empty-title">Nenhuma ficha criada ainda</p>
+        <p class="recent-empty-text">
+          Crie seu primeiro feiticeiro para acompanhar e abrir suas fichas por aqui.
+        </p>
+        <button type="button" class="cta-primary" @click="emit('new-character')">
+          + Criar Nova Ficha
+        </button>
+      </div>
 
-        <article class="feature-card">
-          <div class="feature-icon">🎲</div>
-          <h3 class="feature-title">Perícias e Rolagens de Dados</h3>
-          <p class="feature-text">
-            Testes de perícias calculados dinamicamente com suporte a novas perícias e rolagens rápidas de dano e acerto.
-          </p>
+      <div v-else class="recent-grid">
+        <article
+          v-for="char in recentCharacters"
+          :key="char.id"
+          class="recent-card"
+        >
+          <div class="recent-card-top">
+            <div class="recent-avatar">
+              <img
+                v-if="char.personal.avatarUrl"
+                :src="char.personal.avatarUrl"
+                :alt="char.personal.name"
+                class="recent-avatar-img"
+                referrerpolicy="no-referrer"
+              />
+              <span v-else>{{ (char.personal.name || 'FM').slice(0, 2).toUpperCase() }}</span>
+            </div>
+
+            <div class="recent-identity">
+              <h3 class="recent-name">{{ char.personal.name }}</h3>
+              <p class="recent-meta">
+                <span class="recent-grade">{{ char.progression.grade }}</span>
+                <span>·</span>
+                <span>Nível {{ char.progression.level }}</span>
+                <span>·</span>
+                <span>{{ char.build.origin }}</span>
+              </p>
+            </div>
+          </div>
+
+          <div class="recent-spec">
+            <strong>Especialização:</strong> {{ char.build.specialization }}
+          </div>
+
+          <div class="recent-stats">
+            <div class="recent-stat">
+              <span class="stat-label">PV Máx</span>
+              <span class="stat-val text-red">{{ char.status.maxHp }}</span>
+            </div>
+            <div class="recent-stat">
+              <span class="stat-label">{{ char.build.isRestricted ? 'Estamina' : 'PE Máx' }}</span>
+              <span class="stat-val text-blue">{{ char.status.maxPe }}</span>
+            </div>
+            <div class="recent-stat">
+              <span class="stat-label">Defesa</span>
+              <span class="stat-val">{{ char.status.defense }}</span>
+            </div>
+          </div>
+
+          <div class="recent-card-footer">
+            <span class="recent-date">Atualizada em {{ formatUpdatedAt(char.updatedAt || char.createdAt) }}</span>
+            <button
+              type="button"
+              class="btn-open-recent"
+              @click="emit('open-character', char)"
+            >
+              Abrir Ficha
+            </button>
+          </div>
         </article>
       </div>
     </section>
@@ -201,15 +291,28 @@ const emit = defineEmits<{
   display: block;
 }
 
-/* Features Section */
-.features-section {
+/* Recent Sheets Section */
+.recent-sheets-section {
   padding-top: 2rem;
   border-top: 1px solid var(--color-border);
   margin-bottom: 4rem;
 }
 
 .section-header {
-  margin-bottom: 2.5rem;
+  margin-bottom: 2rem;
+}
+
+.recent-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.btn-view-all {
+  padding: 0.55rem 1rem;
+  font-size: 0.875rem;
 }
 
 .section-title {
@@ -217,7 +320,7 @@ const emit = defineEmits<{
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--color-text-main);
-  margin-bottom: 0.5rem;
+  margin-bottom: 0.4rem;
 }
 
 .section-subtitle {
@@ -225,40 +328,178 @@ const emit = defineEmits<{
   color: var(--color-text-muted);
 }
 
-.features-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 1.5rem;
+.recent-empty-box {
+  background-color: var(--color-bg-surface);
+  border: 1px dashed var(--color-border);
+  border-radius: 12px;
+  padding: 2.5rem 1.5rem;
+  text-align: center;
 }
 
-.feature-card {
+.recent-empty-title {
+  font-size: 1.1rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+  margin-bottom: 0.4rem;
+}
+
+.recent-empty-text {
+  font-size: 0.9rem;
+  color: var(--color-text-muted);
+  margin-bottom: 1.25rem;
+}
+
+.recent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 1.25rem;
+}
+
+.recent-card {
   background-color: var(--color-bg-surface);
   border: 1px solid var(--color-border);
-  border-radius: 10px;
-  padding: 1.75rem;
+  border-radius: 12px;
+  padding: 1.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
   transition: border-color 0.15s ease;
 }
 
-.feature-card:hover {
+.recent-card:hover {
   border-color: var(--color-border-hover);
 }
 
-.feature-icon {
-  font-size: 1.75rem;
-  margin-bottom: 1rem;
+.recent-card-top {
+  display: flex;
+  align-items: center;
+  gap: 0.9rem;
 }
 
-.feature-title {
+.recent-avatar {
+  width: 46px;
+  height: 46px;
+  border-radius: 8px;
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  color: var(--color-accent);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.recent-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.recent-identity {
+  min-width: 0;
+  flex: 1;
+}
+
+.recent-name {
   font-size: 1.1rem;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--color-text-main);
-  margin-bottom: 0.5rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.feature-text {
-  font-size: 0.875rem;
-  line-height: 1.6;
+.recent-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.78rem;
   color: var(--color-text-muted);
+  margin-top: 0.15rem;
+}
+
+.recent-grade {
+  color: #38bdf8;
+  font-weight: 600;
+}
+
+.recent-spec {
+  font-size: 0.84rem;
+  color: var(--color-text-muted);
+  background-color: var(--color-bg-base);
+  border-radius: 6px;
+  padding: 0.4rem 0.65rem;
+}
+
+.recent-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.5rem;
+}
+
+.recent-stat {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.4rem 0.3rem;
+  text-align: center;
+}
+
+.stat-label {
+  display: block;
+  font-size: 0.68rem;
+  color: var(--color-text-subtle);
+  font-weight: 600;
+}
+
+.stat-val {
+  display: block;
+  font-size: 1.02rem;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-main);
+}
+
+.text-red {
+  color: #ef4444;
+}
+
+.text-blue {
+  color: #3b82f6;
+}
+
+.recent-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: auto;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--color-border);
+}
+
+.recent-date {
+  font-size: 0.75rem;
+  color: var(--color-text-subtle);
+}
+
+.btn-open-recent {
+  background-color: var(--color-accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.btn-open-recent:hover {
+  background-color: var(--color-accent-hover);
 }
 
 /* Footer */

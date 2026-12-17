@@ -1,3 +1,3 @@
 # FichaFM
 
-Link para o site rodando no versel: https://ficha-fm-sigma.vercel.app/
+Link para o site rodando no Vercel: https://ficha-fm-sigma.vercel.app/

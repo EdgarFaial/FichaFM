@@ -39,6 +39,14 @@ function isDbConnected() {
     return mongoose.connection.readyState === 1;
 }
 
+function shouldUseMemoryStore(userId) {
+    return !isDbConnected() || userId === 'demo-user';
+}
+
+function isValidMongoId(id) {
+    return typeof id === 'string' && mongoose.Types.ObjectId.isValid(id);
+}
+
 function getOrCreateMemoryUser(userId, email = 'usuario@local') {
     let user = memoryUsersById.get(userId);
     if (!user) {
@@ -138,18 +146,20 @@ class userService {
     }
 
     async getById(id) {
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(id)) {
             return memoryUsersById.get(id) || null;
         }
+        if (!isValidMongoId(id)) return null;
         return await User.findOne({ _id: id });
     }
 
     /** Retorna todas as fichas do usuário */
     async listarFichas(userId) {
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(userId)) {
             const user = getOrCreateMemoryUser(userId);
             return (user.fichas || []).map(f => withNormalizedProgression(f));
         }
+        if (!isValidMongoId(userId)) return [];
         const user = await User.findById(userId).lean();
         if (!user) throw new Error("Usuário não encontrado");
         return (user.fichas || []).map(f => withNormalizedProgression(f));
@@ -157,12 +167,13 @@ class userService {
 
     /** Busca uma ficha específica pelo id */
     async buscarFicha(userId, fichaId) {
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(userId)) {
             const user = memoryUsersById.get(userId);
             if (!user) return null;
             const found = (user.fichas || []).find(f => f.id === fichaId) || null;
             return found ? withNormalizedProgression(found) : null;
         }
+        if (!isValidMongoId(userId)) return null;
         const user = await User.findById(userId).lean();
         if (!user) return null;
         const found = (user.fichas || []).find(f => f.id === fichaId) || null;
@@ -172,11 +183,12 @@ class userService {
     /** Adiciona uma nova ficha */
     async adicionarFicha(userId, ficha) {
         const normalizada = withNormalizedProgression(stripUnsafeKeys(ficha));
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(userId)) {
             const user = getOrCreateMemoryUser(userId);
             user.fichas.push(normalizada);
             return normalizada;
         }
+        if (!isValidMongoId(userId)) throw new Error("Usuário inválido");
         const user = await User.findByIdAndUpdate(
             userId,
             { $push: { fichas: normalizada } },
@@ -189,7 +201,7 @@ class userService {
     /** Atualiza uma ficha, preservando id/userId/createdAt */
     async atualizarFicha(userId, fichaId, dados) {
         const safeDados = stripUnsafeKeys(dados);
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(userId)) {
             const user = memoryUsersById.get(userId);
             if (!user) return null;
             const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
@@ -212,6 +224,7 @@ class userService {
             return atualizada;
         }
 
+        if (!isValidMongoId(userId)) return null;
         const user = await User.findById(userId);
         if (!user) return null;
 
@@ -262,7 +275,7 @@ class userService {
             };
         };
 
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(userId)) {
             const user = memoryUsersById.get(userId);
             if (!user) return null;
             const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
@@ -273,6 +286,7 @@ class userService {
             return result;
         }
 
+        if (!isValidMongoId(userId)) return null;
         const user = await User.findById(userId);
         if (!user) return null;
 
@@ -288,7 +302,7 @@ class userService {
 
     /** Remove uma ficha */
     async removerFicha(userId, fichaId) {
-        if (!isDbConnected()) {
+        if (shouldUseMemoryStore(userId)) {
             const user = memoryUsersById.get(userId);
             if (!user) return null;
             const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
@@ -297,6 +311,7 @@ class userService {
             return true;
         }
 
+        if (!isValidMongoId(userId)) return null;
         const user = await User.findById(userId);
         if (!user) return null;
 

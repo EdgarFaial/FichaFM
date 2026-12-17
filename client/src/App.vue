@@ -145,7 +145,11 @@ const handleSaveXp = async (payload: XpUpdatePayload): Promise<XpUpdateResponse 
     <HomeView
       v-if="activeView === 'home'"
       :user-email="userEmail"
+      :characters="characters"
+      :loading="loading"
       @navigate="handleNavigate"
+      @open-character="handleOpenCharacter"
+      @new-character="handleNewCharacter"
     />
 
     <!-- Login View -->
