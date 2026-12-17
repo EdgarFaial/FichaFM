@@ -37,6 +37,7 @@ class UserController {
                 const isAllowedHost =
                     parsed.hostname === 'localhost' ||
                     parsed.hostname === '127.0.0.1' ||
+                    parsed.hostname.endsWith('.vercel.app') ||
                     parsed.hostname.endsWith('.run.app') ||
                     (appHost && parsed.hostname === appHost);
                 if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && isAllowedHost) {
@@ -54,7 +55,7 @@ class UserController {
     }
 
     _signOAuthState(payloadObj) {
-        const secret = this.JwtService?.chave || process.env.SECRET_KEY || 'senha';
+        const secret = this.JwtService.chave;
         const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
         const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
         return `${payload}.${sig}`;
@@ -63,7 +64,7 @@ class UserController {
     _verifyOAuthState(state) {
         if (!state || typeof state !== 'string' || !state.includes('.')) return null;
         const [payload, sig] = state.split('.');
-        const secret = this.JwtService?.chave || process.env.SECRET_KEY || 'senha';
+        const secret = this.JwtService.chave;
         const expected = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
         if (sig.length !== expected.length) return null;
         if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
@@ -231,12 +232,15 @@ class UserController {
         }
     }
 
-    // ---------- Auth (inalterado) ----------
+    // ---------- Auth ----------
     async googleLogin(req, resp) {
-        const email = req.body.email;
-        if (!email) return resp.status(400).json({ message: "E-mail do Google não informado" });
+        const email = req.body?.email;
+        const googleId = typeof req.body?.googleId === 'string' ? req.body.googleId : 'google-user';
+        if (typeof email !== 'string' || !email.trim()) {
+            return resp.status(400).json({ message: "E-mail do Google não informado" });
+        }
         try {
-            const user = await this.UserService.ensureOAuthUser(req.body.googleId || 'google-user', email);
+            const user = await this.UserService.ensureOAuthUser(googleId, email.trim());
             const token = this.JwtService.criarToken(user.email, user._id);
             return resp.status(200).json({ email: user.email, token });
         } catch (e) {
@@ -245,12 +249,14 @@ class UserController {
     }
 
     async registrar(req, resp) {
-        const { email, password, senha } = req.body;
+        const { email, password, senha } = req.body || {};
         const pass = password || senha;
-        if (!email || !pass) return resp.status(400).json({ message: "E-mail e senha são obrigatórios" });
+        if (typeof email !== 'string' || typeof pass !== 'string' || !email.trim() || !pass) {
+            return resp.status(400).json({ message: "E-mail e senha são obrigatórios" });
+        }
 
         try {
-            const user = await this.UserService.save({ email, password: pass });
+            const user = await this.UserService.save({ email: email.trim(), password: pass });
             const token = this.JwtService.criarToken(user.email, user._id);
             return resp.status(201).json({ email: user.email, token });
         } catch (e) {
@@ -262,12 +268,14 @@ class UserController {
     }
 
     async login(req, resp) {
-        const { email, password, senha } = req.body;
+        const { email, password, senha } = req.body || {};
         const pass = password || senha;
-        if (!email || !pass) return resp.status(400).json({ message: "E-mail e senha são obrigatórios" });
+        if (typeof email !== 'string' || typeof pass !== 'string' || !email.trim() || !pass) {
+            return resp.status(400).json({ message: "E-mail e senha são obrigatórios" });
+        }
 
         try {
-            const user = await this.UserService.login(pass, email);
+            const user = await this.UserService.login(pass, email.trim());
             const token = this.JwtService.criarToken(user.email, user._id);
             return resp.status(200).json({ email: user.email, token });
         } catch (e) {

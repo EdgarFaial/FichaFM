@@ -4,22 +4,36 @@ const mongoose = require('mongoose');
 mongoose.set('bufferCommands', false);
 
 const conexao = async (uri) => {
-    try {
-        console.log("Iniciando conexao com o banco...");
-        const targetUri = uri || process.env.MONGODB_URI;
-        if (!targetUri) {
-            console.warn("MONGODB_URI nao configurada — operando em modo offline.");
-            return false;
-        }
-        await mongoose.connect(targetUri, {
-            serverSelectionTimeoutMS: 2000
-        });
-        console.log("Conexao com o MongoDB estabelecida");
-        return true;
-    } catch (err) {
-        console.warn("MongoDB nao conectado — algumas funcionalidades de persistencia nao estarao disponiveis:", err.message);
+    const targetUri = uri || process.env.MONGODB_URI;
+    if (!targetUri) {
+        console.warn("MONGODB_URI nao configurada — operando em modo offline.");
         return false;
     }
+
+    if (mongoose.connection.readyState === 1) {
+        return true;
+    }
+
+    if (!global.__mongooseConnPromise) {
+        console.log("Iniciando conexao com o banco...");
+        global.__mongooseConnPromise = mongoose
+            .connect(targetUri, {
+                serverSelectionTimeoutMS: 5000,
+                connectTimeoutMS: 5000,
+                maxPoolSize: 10
+            })
+            .then(() => {
+                console.log("Conexao com o MongoDB estabelecida");
+                return true;
+            })
+            .catch((err) => {
+                console.warn("MongoDB nao conectado — algumas funcionalidades de persistencia nao estarao disponiveis:", err.message);
+                global.__mongooseConnPromise = null;
+                return false;
+            });
+    }
+
+    return global.__mongooseConnPromise;
 };
 
 module.exports = conexao;

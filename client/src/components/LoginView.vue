@@ -31,6 +31,7 @@ const handleOAuthMessage = (event: MessageEvent) => {
   if (
     origin &&
     origin !== window.location.origin &&
+    !origin.endsWith('.vercel.app') &&
     !origin.endsWith('.run.app') &&
     !origin.includes('localhost')
   ) {

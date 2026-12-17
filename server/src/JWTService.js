@@ -1,4 +1,7 @@
 const jwt = require("jsonwebtoken");
+const crypto = require("crypto");
+
+const FALLBACK_SECRET = crypto.randomBytes(32).toString("hex");
 
 class JwtService {
   constructor(AlunoService, ServidorService, BcriptService) {
@@ -7,7 +10,7 @@ class JwtService {
     this.BcriptService = BcriptService;
 
     this.tempoExpiracao = 60 * 60 * 24;
-    this.chave = process.env.SECRET_KEY || "senha";
+    this.chave = process.env.SECRET_KEY || FALLBACK_SECRET;
   }
 
   async validar(req, resp, next) {
