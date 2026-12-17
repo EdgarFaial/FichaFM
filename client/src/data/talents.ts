@@ -1,4 +1,4 @@
-import type { AttributeName, Skill, SelectedTalent } from '../types/character';
+import { OFFICIAL_SKILLS, type AttributeName, type Skill, type SelectedTalent } from '../types/character';
 
 export interface TalentAttributeReq {
   opcoes: AttributeName[];
@@ -35,9 +35,288 @@ export interface TalentDefinition {
   opcoes?: string[];
 }
 
+export type TalentAutomationStatus = 'auto' | 'partial' | 'manual';
+
+export interface TalentAutomationMeta {
+  status: TalentAutomationStatus;
+  label: string;
+  detail: string;
+}
+
+export const TALENT_AUTOMATION_META: Record<string, TalentAutomationMeta> = {
+  'afinidade-com-tecnica': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Soma automaticamente +1 Feitiço adicional ao obter e nos níveis 5, 10, 15 e 20.'
+  },
+  'alma-inquebravel': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Marca treinamento em Integridade e calcula RD contra Dano na Alma (1/4 do nível).'
+  },
+  'aptidao-desenvolvida': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Soma +1 automaticamente no nível da Aptidão Amaldiçoada escolhida.'
+  },
+  'artesao-amaldicoado': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Promove automaticamente o Ofício escolhido (Destreinado → Treinado → Mestre).'
+  },
+  'atencao-infalivel': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Soma +5 automaticamente no valor de Atenção da ficha.'
+  },
+  'dedicacao-recompensadora': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Adiciona automaticamente os itens extras ao orçamento do Inventário conforme o Grau.'
+  },
+  'estudo-amaldicoado': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Soma +1 automaticamente nos dois Níveis de Aptidão escolhidos.'
+  },
+  'incremento-de-atributo': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Aplica +2 no valor e +2 no limite máximo do atributo escolhido.'
+  },
+  'mestre-defensivo': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Aplica +2 em FOR/CON, treinamento em Escudos e +50% da RD do escudo equipado.'
+  },
+  'mestre-do-arremesso': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Aplica +4 acerto, +6 dano, +1 dado e +6 m de alcance em armas de arremesso.'
+  },
+  'nocao-e-preparacao': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Calcula e exibe o bônus escalável de TR contra Aptidões Amaldiçoadas (+2 a +5).'
+  },
+  'quebra-de-limites': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Aplica +2 no valor e +2 no limite máximo dos dois atributos escolhidos.'
+  },
+  'resiliencia-melhorada': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Aplica +1 no atributo e promove a salvaguarda escolhida (Treinado ou Mestre).'
+  },
+  'robustez-aprimorada': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Soma PV Máx igual ao nível (+1 por nível) e +2 em Fortitude automaticamente.'
+  },
+  'tecnicas-de-arremesso': {
+    status: 'auto',
+    label: 'Automatizado',
+    detail: 'Aplica +2 acerto e +3 dano automaticamente em armas de arremesso.'
+  },
+
+  'adepto-de-briga': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: '+3 acerto e +2 níveis de dano desarmado são automáticos; manobra livre sem dano é situacional.'
+  },
+  'adepto-de-combate': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Bônus numéricos do estilo escolhido (Defesa, acerto e dano) são automáticos; reações de turno são manuais.'
+  },
+  'adepto-de-feiticaria': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Exibe a Mudança de Fundamento e usos/cena; a redução de -1 PE é aplicada durante o uso.'
+  },
+  'adepto-de-medicina': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula a fórmula de cura pelo nível da ficha; o controle dos usos reduzidos pela metade é manual.'
+  },
+  'discurso-motivador': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula automaticamente os PV Temporários com Nível e Presença; a concessão em cena é manual.'
+  },
+  'especialista-em-concussao': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: '+1 FOR/CON e +1 nível de dano em armas de Impacto são automáticos; mover alvo 3 m (1×/turno) é manual.'
+  },
+  'especialista-em-cortes': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: '+1 FOR/DES e +1 nível de dano em armas de Corte são automáticos; reduzir deslocamento em 4,5 m é manual.'
+  },
+  'especialista-em-perfuracao': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: '+1 FOR/DES e +1 nível de dano em armas de Perfuração são automáticos; rerrolar dados (1×/turno) é manual.'
+  },
+  'expansao-de-reserva': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula os PE temporários adicionais de Energia Antinatural; a recarga por descanso longo é manual.'
+  },
+  'familiaridade-com-tecnica': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula a quantidade extra de Marcas Registradas e exibe a redução para 2 PE.'
+  },
+  'favorecido-pela-sorte': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Exibe o rastreador de 3 Pontos de Sorte por descanso longo; rerrolagens de d20 são manuais.'
+  },
+  'fisico-aperfeicoado': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: '+4,5 m de deslocamento ou +2 em Acrobacia/Atletismo são automáticos; empurrão e distância de pulo são situacionais.'
+  },
+  'guarda-infalivel': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Exibe +3 para resistir a redução de Defesa/TR; imunidade a reação em desastre é regra de turno.'
+  },
+  'investida-aprimorada': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula +3 m e +BT no acerto de investida; o teste oposto de Atletismo para derrubar ocorre em combate.'
+  },
+  'mestre-da-criacao': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +2 nos dois Ofícios escolhidos automaticamente; a criação extra ocorre em interlúdio.'
+  },
+  'mestre-das-armas': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +2 em FOR ou DES automaticamente e registra a escolha (4 armas ou crítico de grupo).'
+  },
+  'mestre-dos-chicotes': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Aplica +4 dano e +1,5 m alcance automaticamente em chicotes; o puxão (TR de Fortitude) é de combate.'
+  },
+  'provocacao-desafiadora': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula usos como Ação Livre (1/2 mod. Presença); a obrigação de ataque do alvo ocorre em turno.'
+  },
+  'reposicao-sanguinea': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Registra +5 na cura do Vigor Maldito; uso como Ação Bônus ou Reação ocorre em combate.'
+  },
+  'tecnicas-agressivas-de-escudo': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Calcula o dano Xd6 + FOR do empurrão de escudo; a manobra de Ação Bônus ocorre em combate.'
+  },
+  'tecnicas-de-empunhadura-dupla': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +1 Defesa automaticamente com duas armas equipadas; o saque duplo ocorre em combate.'
+  },
+  'tecnicas-de-mobilidade': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +3 m no Deslocamento automaticamente; o teste de Reflexos contra oportunidades é de turno.'
+  },
+  'tecnicas-de-ocultamento': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +BT automaticamente em Furtividade; a extensão de Desprevenida em surpresa é de combate.'
+  },
+  'tecnicas-de-reacao-rapida': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +5 na Iniciativa automaticamente; a rerrolagem caso não aja primeiro é manual.'
+  },
+  'tecnicas-defensivas-de-escudo': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Zera penalidade de DES, soma RD do escudo em Reflexos e calcula usos/descanso; a reação é manual.'
+  },
+  'tempestade-de-ideias': {
+    status: 'partial',
+    label: 'Parcialmente automatizado',
+    detail: 'Soma +1 no atributo, treina a perícia escolhida e calcula usos/descanso curto; ferramenta fica a critério do jogador.'
+  },
+
+  'apaziguador-de-tecnica': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Reação condicional de Golpe de Oportunidade e teste de concentração contra conjuração inimiga.'
+  },
+  'ataque-infalivel': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Rerrolagem condicional de dano 1× por rodada e proteção contra redução de níveis de dano.'
+  },
+  'determinado-a-viver': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Acionado manualmente 1× por dia ao falhar nos testes de morte e vantagem neles.'
+  },
+  'manual-de-tecnica': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Regra especial de criação de feitiço de nível superior e redução de recarga da Técnica Máxima.'
+  },
+  'movimentos-acrobaticos': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Reação condicional ao ser derrubado (teste oposto de Acrobacia e bônus temporário de 1 rodada).'
+  },
+  'perceber-oportunidade': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Regra de combate por turno (até 2 Golpes de Oportunidade por rodada com vantagem).'
+  },
+  'saltador-constante': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Movimentação tática de salto consecutivo e bônus situacional ao terminar ao lado do alvo.'
+  },
+  'tecnicas-do-sentinela': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Controle de oportunidade em combate (zera deslocamento e reação contra ataques a aliados a 1,5 m).'
+  },
+  'voto-malevolente': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Regra narrativa para negociação de votos emergenciais sem malefício maior que o benefício.'
+  },
+  'wrestling': {
+    status: 'manual',
+    label: 'Não automatizado',
+    detail: 'Manobras avançadas de agarrão e arremesso de criatura em combate.'
+  }
+};
+
+export function getTalentAutomationMeta(talentId: string): TalentAutomationMeta {
+  return (
+    TALENT_AUTOMATION_META[talentId] || {
+      status: 'manual',
+      label: 'Não automatizado',
+      detail: 'Aplicado manualmente pelo jogador durante a sessão.'
+    }
+  );
+}
+
 export const TALENT_CHOICE_OPTIONS: Record<string, string[]> = {
   'artesao-amaldicoado': ['Ofício (Ferreiro)', 'Ofício (Canalisador)'],
   'incremento-de-atributo': ['Força (+2)', 'Destreza (+2)', 'Constituição (+2)', 'Inteligência (+2)', 'Sabedoria (+2)', 'Presença (+2)'],
+  'quebra-de-limites': ['Força (+2)', 'Destreza (+2)', 'Constituição (+2)', 'Inteligência (+2)', 'Sabedoria (+2)', 'Presença (+2)'],
   'mestre-das-armas': [
     'Força (+2) · Treinado em 4 armas',
     'Força (+2) · Efeito de crítico de um grupo',
@@ -51,14 +330,78 @@ export const TALENT_CHOICE_OPTIONS: Record<string, string[]> = {
   'especialista-em-concussao': ['+1 Força', '+1 Constituição'],
   'especialista-em-cortes': ['+1 Força', '+1 Destreza'],
   'especialista-em-perfuracao': ['+1 Força', '+1 Destreza'],
+  'mestre-da-criacao': ['Ofício (Alquimista)', 'Ofício (Artesão)', 'Ofício (Canalisador)', 'Ofício (Ferreiro)'],
   'estudo-amaldicoado': [
     'Aura + Controle e Leitura',
     'Aura + Barreira',
+    'Aura + Domínio',
+    'Aura + Energia Reversa',
     'Controle e Leitura + Barreira',
+    'Controle e Leitura + Domínio',
+    'Controle e Leitura + Energia Reversa',
     'Barreira + Domínio',
-    'Controle e Leitura + Energia Reversa'
+    'Barreira + Energia Reversa',
+    'Domínio + Energia Reversa'
+  ],
+  'adepto-de-combate': [
+    'Estilo Defensivo',
+    'Estilo do Arremessador',
+    'Estilo do Duelista',
+    'Estilo do Interceptador',
+    'Estilo do Protetor',
+    'Estilo Distante',
+    'Estilo Duplo',
+    'Estilo Massivo'
+  ],
+  'adepto-de-feiticaria': [
+    'Feitiço Cruel',
+    'Feitiço Distante',
+    'Feitiço Duplicado',
+    'Feitiço Expansivo',
+    'Feitiço Potente',
+    'Feitiço Preciso'
   ]
 };
+
+const ALL_SKILL_NAMES_FOR_TALENTS = OFFICIAL_SKILLS.map(s => s.name);
+const OFICIO_SKILL_NAMES = ALL_SKILL_NAMES_FOR_TALENTS.filter(n => n.startsWith('Ofício'));
+const WEAPON_GROUP_OPTIONS = [
+  'Arco',
+  'Bastão',
+  'Besta',
+  'Chicote',
+  'Dardo',
+  'Espada',
+  'Faca',
+  'Haste',
+  'Machado',
+  'Martelo',
+  'Pugilato',
+  'Tiro'
+];
+
+export const TALENT_SECONDARY_CHOICE_OPTIONS: Record<string, string[]> = {
+  'quebra-de-limites': ['Força (+2)', 'Destreza (+2)', 'Constituição (+2)', 'Inteligência (+2)', 'Sabedoria (+2)', 'Presença (+2)'],
+  'tempestade-de-ideias': ALL_SKILL_NAMES_FOR_TALENTS,
+  'mestre-da-criacao': OFICIO_SKILL_NAMES,
+  'mestre-das-armas': WEAPON_GROUP_OPTIONS
+};
+
+export function getTalentSecondaryChoiceOptions(talentId: string, primaryOption?: string): string[] {
+  if (talentId === 'mestre-das-armas') {
+    if (primaryOption && primaryOption.includes('4 armas')) {
+      return [];
+    }
+    return WEAPON_GROUP_OPTIONS;
+  }
+  if (talentId === 'quebra-de-limites') {
+    return TALENT_SECONDARY_CHOICE_OPTIONS['quebra-de-limites'].filter(o => o !== primaryOption);
+  }
+  if (talentId === 'mestre-da-criacao') {
+    return OFICIO_SKILL_NAMES.filter(o => o !== primaryOption);
+  }
+  return TALENT_SECONDARY_CHOICE_OPTIONS[talentId] || [];
+}
 
 export const OFFICIAL_TALENTS: TalentDefinition[] = [
   {
@@ -521,7 +864,8 @@ export const OFFICIAL_TALENTS: TalentDefinition[] = [
     resumo: 'Escolha um dos efeitos abaixo.',
     opcoes: [
       'Deslocamento +4,5 m',
-      '+2 em Acrobacia ou Atletismo (escolher um)',
+      '+2 em Acrobacia',
+      '+2 em Atletismo',
       'Distância de empurrar criatura ou arremessar objeto (Desarmar ou Empurrar) +3 m',
       'Distância de todo pulo aumenta em metade da distância total'
     ]

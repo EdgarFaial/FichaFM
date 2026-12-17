@@ -79,10 +79,19 @@ import {
 import {
   OFFICIAL_TALENTS,
   TALENT_CHOICE_OPTIONS,
+  TALENT_AUTOMATION_META,
+  getTalentAutomationMeta,
+  getTalentSecondaryChoiceOptions,
   evaluateTalentPrerequisites,
   countAdeptoTalents,
-  type TalentDefinition
+  type TalentDefinition,
+  type TalentAutomationStatus
 } from '../data/talents';
+import {
+  computeTalentAutomation,
+  stepDamageDice,
+  addDamageDiceCount
+} from '../utils/talentAutomation';
 import { 
   calculateModifier,
   calculateTrainingBonus, 
@@ -497,19 +506,12 @@ const specLiveContext = computed(() => ({
   trainingBonus: calculatedTrainingBonus.value,
   specializationId: effectiveSpecId.value,
   isRestricted: isRestricted.value,
-  attributes: {
-    forca: Number(forca.value),
-    destreza: Number(destreza.value),
-    constituicao: Number(constituicao.value),
-    inteligencia: Number(inteligencia.value),
-    sabedoria: Number(sabedoria.value),
-    presenca: Number(presenca.value)
-  },
+  attributes: { ...talentAuto.value.effectiveAttributes },
   selectedAbilities: selectedSpecializationAbilities.value,
   choices: specializationChoices.value,
   weapons: weapons.value,
   inventory: inventory.value,
-  skills: skills.value
+  skills: talentAuto.value.effectiveSkills
 }));
 
 const specProfile = computed(() =>
@@ -576,9 +578,7 @@ const vitals = computed(() => {
     hpSwapDelta = Number(level.value) * (cappedAlt - effModCon);
   }
 
-  const hasRobustez = talents.value.some(t => t.talentId === 'robustez-aprimorada');
-  const hasMobilidade = talents.value.some(t => t.talentId === 'tecnicas-de-mobilidade');
-  const hasReacaoRapida = talents.value.some(t => t.talentId === 'tecnicas-de-reacao-rapida');
+  const talVitals = talentAuto.value.vitalsBonuses;
   const hasAuraMacica = !isRestricted.value && selectedAptitudes.value.some(a => a.aptitudeId === 'aura-macica');
   const hasRaioNegro = !isRestricted.value && selectedAptitudes.value.some(a => a.aptitudeId === 'raio-negro');
   const auraMacicaBonus = hasAuraMacica ? (Number(effectiveAptitudes.value.aura) || 0) : 0;
@@ -590,13 +590,14 @@ const vitals = computed(() => {
 
   const totalMaxHp = Math.max(
     1,
-    base.maxHp + (hasRobustez ? Number(level.value) : 0) + equipBonus.maxHpBonus + specProfile.value.maxHpDelta + hpSwapDelta
+    base.maxHp + talVitals.maxHpBonus + equipBonus.maxHpBonus + specProfile.value.maxHpDelta + hpSwapDelta
   );
   const totalMaxPe = Math.max(0, base.maxPe + raioNegroPeBonus + specProfile.value.maxPeDelta);
   const totalDefense = Math.max(
     0,
     base.defense +
       equipBonus.defenseBonus +
+      talVitals.defenseBonus +
       overload.defensePenalty +
       auraMacicaBonus +
       defSwapDelta +
@@ -604,11 +605,11 @@ const vitals = computed(() => {
   );
   const totalMovement = Math.max(
     0,
-    base.movement + (hasMobilidade ? 3 : 0) + overload.movementPenalty + specProfile.value.movementDelta
+    base.movement + talVitals.movementBonus + overload.movementPenalty + specProfile.value.movementDelta
   );
   const totalRd = Math.max(
     0,
-    base.damageReduction + equipBonus.rdBonus + specProfile.value.defense.generalRd
+    base.damageReduction + equipBonus.rdBonus + talVitals.shieldExtraRdBonus + specProfile.value.defense.generalRd
   );
 
   return {
@@ -619,7 +620,7 @@ const vitals = computed(() => {
     defense: totalDefense,
     movement: totalMovement,
     damageReduction: totalRd,
-    initiative: base.initiative + (hasReacaoRapida ? 5 : 0) + specProfile.value.initiativeDelta
+    initiative: base.initiative + talVitals.initiativeBonus + specProfile.value.initiativeDelta
   };
 });
 
@@ -770,12 +771,13 @@ const earnedAptitudePoints = computed(() =>
 
 const effectiveAptitudes = computed<AptitudeLevels>(() => {
   const b = specProfile.value.aptitudeLevelBonuses;
+  const t = talentAuto.value.aptitudeBonuses;
   return {
-    aura: Math.min(5, (Number(aptitudes.value.aura) || 0) + (b.aura || 0)),
-    controleLeitura: Math.min(5, (Number(aptitudes.value.controleLeitura) || 0) + (b.controleLeitura || 0)),
-    barreira: Math.min(5, (Number(aptitudes.value.barreira) || 0) + (b.barreira || 0)),
-    dominio: Math.min(5, (Number(aptitudes.value.dominio) || 0) + (b.dominio || 0)),
-    energiaReversa: Math.min(5, (Number(aptitudes.value.energiaReversa) || 0) + (b.energiaReversa || 0))
+    aura: Math.min(5, (Number(aptitudes.value.aura) || 0) + (t.aura || 0) + (b.aura || 0)),
+    controleLeitura: Math.min(5, (Number(aptitudes.value.controleLeitura) || 0) + (t.controleLeitura || 0) + (b.controleLeitura || 0)),
+    barreira: Math.min(5, (Number(aptitudes.value.barreira) || 0) + (t.barreira || 0) + (b.barreira || 0)),
+    dominio: Math.min(5, (Number(aptitudes.value.dominio) || 0) + (t.dominio || 0) + (b.dominio || 0)),
+    energiaReversa: Math.min(5, (Number(aptitudes.value.energiaReversa) || 0) + (t.energiaReversa || 0) + (b.energiaReversa || 0))
   };
 });
 
@@ -857,20 +859,35 @@ const filteredAptitudes = computed(() => {
 const getEditorWeaponProfile = (wp: Weapon) => {
   const aptProf = resolveWeaponCombatProfile(wp, aptitudeLiveContext.value, props.initialData?.aptitudeRuntime || {}, isRestricted.value);
   const specWep = resolveSpecWeaponProfile(wp, specLiveContext.value, props.initialData?.specRuntime || {}, specProfile.value);
+  const talWep = talentAuto.value.getWeaponModifiers(wp);
+
+  let effectiveDamageDice = stepDamageDice(specWep.effectiveDamageDice, talWep.diceStepDelta);
+  effectiveDamageDice = addDamageDiceCount(effectiveDamageDice, talWep.extraDiceCount);
+
   return {
     aptProf,
     specWep,
+    talWep,
     extraDice: [...specWep.extraDice, ...aptProf.extraDice],
-    flatDamageDelta: aptProf.flatDamageDelta + specWep.flatDamageDelta,
-    attackBonusDelta: aptProf.attackBonusDelta + specWep.attackBonusDelta,
-    effectiveDamageDice: specWep.effectiveDamageDice,
+    flatDamageDelta: aptProf.flatDamageDelta + specWep.flatDamageDelta + talWep.damageBonus,
+    attackBonusDelta: aptProf.attackBonusDelta + specWep.attackBonusDelta + talWep.attackBonus,
+    extraRangeMeters: talWep.extraRangeMeters,
+    effectiveDamageDice,
     effectiveCritical: adjustCriticalString(wp.critical, specWep.critMarginReduction),
     damageTypeNote: aptProf.damageTypeNote,
     activeChips: [
       ...specWep.activeChips.map(c => ({ key: c.id, label: c.label })),
-      ...aptProf.activeChips.map(c => ({ key: c.aptitudeId, label: c.label }))
+      ...aptProf.activeChips.map(c => ({ key: c.aptitudeId, label: c.label })),
+      ...talWep.reasons.map((r, idx) => ({ key: `tal-${wp.id}-${idx}`, label: r }))
     ]
   };
+};
+
+const getEditorWeaponRange = (wp: Weapon): string => {
+  const baseRange = wp.range || 'Corpo a corpo';
+  const extra = talentAuto.value.getWeaponModifiers(wp).extraRangeMeters;
+  if (!extra) return baseRange;
+  return `${baseRange} (+${String(extra).replace('.', ',')}m talento)`;
 };
 
 const getEditorWeaponAttackBonus = (wp: Weapon) => {
@@ -958,9 +975,24 @@ const talents = ref<SelectedTalent[]>(
 
 const talentSearch = ref('');
 const talentCategoryFilter = ref<'todos' | 'geral' | 'origem' | 'disponiveis'>('todos');
+const talentAutomationFilter = ref<'todos' | TalentAutomationStatus>('todos');
 const pendingTalentChoices = ref<Record<string, string>>({});
+const pendingSecondaryTalentChoices = ref<Record<string, string>>({});
 
 const adeptoCount = computed(() => countAdeptoTalents(talents.value));
+
+const talentAutomationCounts = computed(() => {
+  let auto = 0;
+  let partial = 0;
+  let manual = 0;
+  for (const t of OFFICIAL_TALENTS) {
+    const status = (TALENT_AUTOMATION_META[t.id]?.status) || 'manual';
+    if (status === 'auto') auto += 1;
+    else if (status === 'partial') partial += 1;
+    else manual += 1;
+  }
+  return { auto, partial, manual };
+});
 
 const talentContext = computed(() => {
   const originObj = OFFICIAL_ORIGINS.find(o => o.id === selectedOriginId.value) || OFFICIAL_ORIGINS[0];
@@ -968,16 +1000,9 @@ const talentContext = computed(() => {
     level: Number(level.value),
     originName: originObj.name,
     isRestricted: isRestricted.value,
-    attributes: {
-      forca: Number(forca.value),
-      destreza: Number(destreza.value),
-      constituicao: Number(constituicao.value),
-      inteligencia: Number(inteligencia.value),
-      sabedoria: Number(sabedoria.value),
-      presenca: Number(presenca.value)
-    },
-    skills: skills.value,
-    savingThrows: savingThrows.value,
+    attributes: { ...specProfile.value.effectiveAttributes },
+    skills: talentAuto.value.effectiveSkills,
+    savingThrows: talentAuto.value.effectiveSavingThrows,
     techniquesCount: techniques.value.length,
     selectedTalents: talents.value
   };
@@ -985,6 +1010,34 @@ const talentContext = computed(() => {
 
 const getTalentChoiceOptions = (talent: TalentDefinition): string[] => {
   return talent.opcoes || TALENT_CHOICE_OPTIONS[talent.id] || [];
+};
+
+const getTalentSecondaryChoices = (talentId: string, primaryOpt?: string): string[] => {
+  return getTalentSecondaryChoiceOptions(talentId, primaryOpt);
+};
+
+const getTalentDefById = (talentId: string): TalentDefinition | undefined => {
+  return OFFICIAL_TALENTS.find(t => t.id === talentId);
+};
+
+const handlePendingPrimaryChoiceChange = (talentId: string, val: string) => {
+  pendingTalentChoices.value[talentId] = val;
+  const secOpts = getTalentSecondaryChoiceOptions(talentId, val);
+  if (secOpts.length === 0) {
+    delete pendingSecondaryTalentChoices.value[talentId];
+  } else if (!secOpts.includes(pendingSecondaryTalentChoices.value[talentId])) {
+    pendingSecondaryTalentChoices.value[talentId] = secOpts[0];
+  }
+};
+
+const handleSelectedPrimaryChoiceChange = (sel: SelectedTalent, val: string) => {
+  sel.selectedOption = val;
+  const secOpts = getTalentSecondaryChoiceOptions(sel.talentId, val);
+  if (secOpts.length === 0) {
+    sel.secondaryOption = undefined;
+  } else if (!sel.secondaryOption || !secOpts.includes(sel.secondaryOption)) {
+    sel.secondaryOption = secOpts[0];
+  }
 };
 
 const getTalentEval = (talent: TalentDefinition) => {
@@ -1005,6 +1058,8 @@ const addTalent = (talent: TalentDefinition) => {
   if (isTalentBlockedByRepeatRule(talent)) return;
   const choices = getTalentChoiceOptions(talent);
   const chosen = choices.length > 0 ? (pendingTalentChoices.value[talent.id] || choices[0]) : undefined;
+  const secChoices = getTalentSecondaryChoiceOptions(talent.id, chosen);
+  const secondary = secChoices.length > 0 ? (pendingSecondaryTalentChoices.value[talent.id] || secChoices[0]) : undefined;
 
   talents.value.push({
     instanceId: `tal-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -1012,7 +1067,8 @@ const addTalent = (talent: TalentDefinition) => {
     name: talent.nome,
     category: talent.categoria,
     summary: talent.resumo,
-    selectedOption: chosen
+    selectedOption: chosen,
+    secondaryOption: secondary
   });
 };
 
@@ -1027,6 +1083,11 @@ const filteredTalents = computed(() => {
     if (talentCategoryFilter.value === 'origem' && talent.categoria !== 'origem') return false;
     if (talentCategoryFilter.value === 'disponiveis' && !getTalentEval(talent).met) return false;
 
+    if (talentAutomationFilter.value !== 'todos') {
+      const meta = getTalentAutomationMeta(talent.id);
+      if (meta.status !== talentAutomationFilter.value) return false;
+    }
+
     if (!q) return true;
     return (
       talent.nome.toLowerCase().includes(q) ||
@@ -1036,14 +1097,29 @@ const filteredTalents = computed(() => {
   });
 });
 
-// Attribute helper (usa atributos efetivos considerando Pináculo Físico)
+// Attribute helper (usa atributos efetivos considerando Talentos + Pináculo Físico)
 const getAttributeScore = (attr: AttributeName): number => {
   return specProfile.value.effectiveAttributes[attr] ?? 10;
 };
 
+const getAttrCardHint = (attr: AttributeName): string => {
+  const parts: string[] = [];
+  const talReasons = talentAuto.value.attributeReasons[attr] || [];
+  if (talReasons.length > 0) {
+    parts.push(talReasons.join(' · '));
+  }
+  const specNote = specProfile.value.attributeBonusNotes[attr];
+  if (specNote) {
+    parts.push(specNote);
+  }
+  return parts.join(' · ');
+};
+
 const getSkillTotal = (attr: AttributeName, training: SkillTraining, otherBonus: number = 0, skillName?: string) => {
   const score = getAttributeScore(attr);
-  let extra = (Number(otherBonus) || 0) + specProfile.value.allSkillBonus;
+  const st = skillName ? talentAuto.value.getSkillState(skillName, training) : null;
+  const effTraining = st ? st.effectiveTraining : training;
+  let extra = (Number(otherBonus) || 0) + (st ? st.autoBonus : 0) + specProfile.value.allSkillBonus;
   if (skillName && specProfile.value.skillBonuses[skillName]) {
     extra += specProfile.value.skillBonuses[skillName];
   }
@@ -1054,7 +1130,7 @@ const getSkillTotal = (attr: AttributeName, training: SkillTraining, otherBonus:
   ) {
     extra += Math.floor((Number(effectiveAptitudes.value.aura) || 0) / 2);
   }
-  return calculateSkillBonus(score, training, calculatedTrainingBonus.value, extra);
+  return calculateSkillBonus(score, effTraining, calculatedTrainingBonus.value, extra);
 };
 
 // Testes de Resistência (Salvaguardas)
@@ -1072,8 +1148,16 @@ const savingThrows = ref<SavingThrowsMap>(
 const getSavingThrowTotal = (attr: AttributeName) => {
   const score = getAttributeScore(attr);
   const cfg = savingThrows.value[attr] || { trained: false, otherBonus: 0 };
-  const extra = (Number(cfg.otherBonus) || 0) + (specProfile.value.savingThrowBonuses[attr] || 0);
-  return calculateSavingThrowBonus(score, cfg.trained, calculatedTrainingBonus.value, extra);
+  const stState = talentAuto.value.savingThrowStates[attr];
+  const isTrained = stState.effectiveRank !== 'destreinado';
+  const mestreExtra = stState.effectiveRank === 'mestre' ? Math.floor(calculatedTrainingBonus.value / 2) : 0;
+  const extra =
+    (Number(cfg.otherBonus) || 0) +
+    stState.autoBonus +
+    stState.shieldBonus +
+    mestreExtra +
+    (specProfile.value.savingThrowBonuses[attr] || 0);
+  return calculateSavingThrowBonus(score, isTrained, calculatedTrainingBonus.value, extra);
 };
 
 // CD de Resistência de Técnicas e Habilidades: 8 + BT + Modificador Chave + Bônus Equip. + Bônus Especialização
@@ -1213,7 +1297,9 @@ const handleAddWeapon = () => {
 };
 
 const addWeaponPreset = (preset: WeaponPreset | Omit<Weapon, 'id'>) => {
-  const { weaponKind: _wk, tier: _t, ...weaponFields } = preset as WeaponPreset;
+  const weaponFields = { ...preset } as Partial<WeaponPreset>;
+  delete weaponFields.weaponKind;
+  delete weaponFields.tier;
   weapons.value.push({
     id: `wp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     ...JSON.parse(JSON.stringify(weaponFields)),
@@ -1233,6 +1319,32 @@ const inventory = ref<InventoryItem[]>(
     : []
 );
 const inventoryCapacityBonus = ref<number>(props.initialData?.inventoryCapacityBonus ?? 0);
+
+// Motor central de automação de Talentos (calcula bônus passivos sobre os atributos/perícias/armas base)
+const talentAuto = computed(() => {
+  const specObj = OFFICIAL_SPECIALIZATIONS.find(s => s.id === effectiveSpecId.value);
+  return computeTalentAutomation({
+    level: Number(level.value),
+    grade: calculatedGrade.value,
+    specializationId: effectiveSpecId.value,
+    specializationName: specObj?.name,
+    isRestricted: isRestricted.value,
+    baseAttributes: {
+      forca: Number(forca.value),
+      destreza: Number(destreza.value),
+      constituicao: Number(constituicao.value),
+      inteligencia: Number(inteligencia.value),
+      sabedoria: Number(sabedoria.value),
+      presenca: Number(presenca.value)
+    },
+    baseSkills: skills.value,
+    baseSavingThrows: savingThrows.value,
+    baseAptitudes: aptitudes.value,
+    selectedTalents: talents.value,
+    weapons: weapons.value,
+    inventory: inventory.value
+  });
+});
 
 const inventorySearch = ref('');
 const inventoryCatalogFilter = ref<'todos' | 'uniforme' | 'escudo' | 'kit' | 'acessorio' | 'farmaco' | 'mistura' | 'talisma' | 'espiritual' | 'arma'>('todos');
@@ -1264,7 +1376,11 @@ const carryLimit = computed(() =>
   )
 );
 const overloadState = computed(() => getOverloadState(usedSpaces.value, carryLimit.value));
-const equippedEffects = computed(() => calculateEquippedEffects(inventory.value));
+const equippedEffects = computed(() =>
+  calculateEquippedEffects(inventory.value, {
+    ignoreShieldDexPenalty: talentAuto.value.vitalsBonuses.ignoreShieldDexPenalty
+  })
+);
 const currentGradeBudget = computed(() => GRADE_EQUIPMENT_BUDGET[calculatedGrade.value] || GRADE_EQUIPMENT_BUDGET['Quarto Grau']);
 const totalInventoryCount = computed(() => physicalWeapons.value.length + inventory.value.length);
 
@@ -1469,13 +1585,12 @@ const handleSave = () => {
     ? OFFICIAL_SPECIALIZATIONS.find(s => s.id === 'restringido')
     : (OFFICIAL_SPECIALIZATIONS.find(s => s.id === selectedSpecId.value) || OFFICIAL_SPECIALIZATIONS[0]);
 
-  // Percepção total para Atenção (p. 18) + bônus de Atenção Infalível (+5) + Especialização
+  // Percepção total para Atenção (p. 18) + bônus de talentos (Atenção Infalível) + Especialização
   const percepcaoSkill = skills.value.find((s: Skill) => s.name === 'Percepção');
-  const percepcaoBonus = percepcaoSkill 
-    ? getSkillTotal('sabedoria', percepcaoSkill.training, percepcaoSkill.otherBonus || 0, 'Percepção') 
+  const percepcaoBonus = percepcaoSkill
+    ? getSkillTotal('sabedoria', percepcaoSkill.training, percepcaoSkill.otherBonus || 0, 'Percepção')
     : modSab.value;
-  const hasAtencaoInfalivel = talents.value.some(t => t.talentId === 'atencao-infalivel');
-  const attention = 10 + percepcaoBonus + (hasAtencaoInfalivel ? 5 : 0) + specProfile.value.attentionDelta;
+  const attention = 10 + percepcaoBonus + talentAuto.value.vitalsBonuses.attentionBonus + specProfile.value.attentionDelta;
 
   const sheet: CharacterSheet = {
     id: props.initialData?.id || `char-${Date.now()}`,
@@ -2586,46 +2701,55 @@ const handleSave = () => {
         <div class="attributes-inputs-grid">
           <div class="attr-input-card">
             <div class="attr-card-header">FORÇA (FOR)</div>
-            <input v-model.number="forca" type="number" min="1" max="30" class="attr-val-input" />
+            <input v-model.number="forca" type="number" min="1" :max="talentAuto.attributeLimits.forca" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modFor >= 0 ? `+${modFor}` : modFor }}</strong></span>
-            <span v-if="specProfile.attributeBonusNotes.forca" class="attr-bonus-note">{{ specProfile.attributeBonusNotes.forca }} (Total: {{ specProfile.effectiveAttributes.forca }})</span>
+            <span v-if="getAttrCardHint('forca')" class="attr-bonus-note">{{ getAttrCardHint('forca') }} (Total: {{ specProfile.effectiveAttributes.forca }} / Limite {{ talentAuto.attributeLimits.forca }})</span>
+            <span v-else-if="talentAuto.attributeLimits.forca > 20" class="attr-bonus-note">Limite: {{ talentAuto.attributeLimits.forca }}</span>
             <span class="attr-sub">Dano físico e Atletismo</span>
           </div>
 
           <div class="attr-input-card">
             <div class="attr-card-header">DESTREZA (DES)</div>
-            <input v-model.number="destreza" type="number" min="1" max="30" class="attr-val-input" />
+            <input v-model.number="destreza" type="number" min="1" :max="talentAuto.attributeLimits.destreza" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modDes >= 0 ? `+${modDes}` : modDes }}</strong></span>
-            <span v-if="specProfile.attributeBonusNotes.destreza" class="attr-bonus-note">{{ specProfile.attributeBonusNotes.destreza }} (Total: {{ specProfile.effectiveAttributes.destreza }})</span>
+            <span v-if="getAttrCardHint('destreza')" class="attr-bonus-note">{{ getAttrCardHint('destreza') }} (Total: {{ specProfile.effectiveAttributes.destreza }} / Limite {{ talentAuto.attributeLimits.destreza }})</span>
+            <span v-else-if="talentAuto.attributeLimits.destreza > 20" class="attr-bonus-note">Limite: {{ talentAuto.attributeLimits.destreza }}</span>
             <span class="attr-sub">Defesa, Acrobacia e Furtividade</span>
           </div>
 
           <div class="attr-input-card">
             <div class="attr-card-header">CONSTITUIÇÃO (CON)</div>
-            <input v-model.number="constituicao" type="number" min="1" max="30" class="attr-val-input" />
+            <input v-model.number="constituicao" type="number" min="1" :max="talentAuto.attributeLimits.constituicao" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modCon >= 0 ? `+${modCon}` : modCon }}</strong></span>
-            <span v-if="specProfile.attributeBonusNotes.constituicao" class="attr-bonus-note">{{ specProfile.attributeBonusNotes.constituicao }} (Total: {{ specProfile.effectiveAttributes.constituicao }})</span>
+            <span v-if="getAttrCardHint('constituicao')" class="attr-bonus-note">{{ getAttrCardHint('constituicao') }} (Total: {{ specProfile.effectiveAttributes.constituicao }} / Limite {{ talentAuto.attributeLimits.constituicao }})</span>
+            <span v-else-if="talentAuto.attributeLimits.constituicao > 20" class="attr-bonus-note">Limite: {{ talentAuto.attributeLimits.constituicao }}</span>
             <span class="attr-sub">Pontos de Vida e Fortitude</span>
           </div>
 
           <div class="attr-input-card">
             <div class="attr-card-header">INTELIGÊNCIA (INT)</div>
-            <input v-model.number="inteligencia" type="number" min="1" max="30" class="attr-val-input" />
+            <input v-model.number="inteligencia" type="number" min="1" :max="talentAuto.attributeLimits.inteligencia" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modInt >= 0 ? `+${modInt}` : modInt }}</strong></span>
+            <span v-if="getAttrCardHint('inteligencia')" class="attr-bonus-note">{{ getAttrCardHint('inteligencia') }} (Total: {{ specProfile.effectiveAttributes.inteligencia }} / Limite {{ talentAuto.attributeLimits.inteligencia }})</span>
+            <span v-else-if="talentAuto.attributeLimits.inteligencia > 20" class="attr-bonus-note">Limite: {{ talentAuto.attributeLimits.inteligencia }}</span>
             <span class="attr-sub">Feitiçaria, Investigação e PE</span>
           </div>
 
           <div class="attr-input-card">
             <div class="attr-card-header">SABEDORIA (SAB)</div>
-            <input v-model.number="sabedoria" type="number" min="1" max="30" class="attr-val-input" />
+            <input v-model.number="sabedoria" type="number" min="1" :max="talentAuto.attributeLimits.sabedoria" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modSab >= 0 ? `+${modSab}` : modSab }}</strong></span>
+            <span v-if="getAttrCardHint('sabedoria')" class="attr-bonus-note">{{ getAttrCardHint('sabedoria') }} (Total: {{ specProfile.effectiveAttributes.sabedoria }} / Limite {{ talentAuto.attributeLimits.sabedoria }})</span>
+            <span v-else-if="talentAuto.attributeLimits.sabedoria > 20" class="attr-bonus-note">Limite: {{ talentAuto.attributeLimits.sabedoria }}</span>
             <span class="attr-sub">Percepção, Intuição e Ocultismo</span>
           </div>
 
           <div class="attr-input-card">
             <div class="attr-card-header">PRESENÇA (PRE)</div>
-            <input v-model.number="presenca" type="number" min="1" max="30" class="attr-val-input" />
+            <input v-model.number="presenca" type="number" min="1" :max="talentAuto.attributeLimits.presenca" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modPre >= 0 ? `+${modPre}` : modPre }}</strong></span>
+            <span v-if="getAttrCardHint('presenca')" class="attr-bonus-note">{{ getAttrCardHint('presenca') }} (Total: {{ specProfile.effectiveAttributes.presenca }} / Limite {{ talentAuto.attributeLimits.presenca }})</span>
+            <span v-else-if="talentAuto.attributeLimits.presenca > 20" class="attr-bonus-note">Limite: {{ talentAuto.attributeLimits.presenca }}</span>
             <span class="attr-sub">Enganação, Persuasão e Vontade</span>
           </div>
         </div>
@@ -2638,7 +2762,7 @@ const handleSave = () => {
           <div class="summary-item">
             <span class="summary-label">Pontos de Vida Máximos (PV)</span>
             <span class="summary-value text-red">{{ vitals.maxHp }}</span>
-            <span class="summary-formula">Inicial de Especialização + CON + (Nível - 1) * (Ganho + CON)</span>
+            <span class="summary-formula">Inicial de Especialização + CON + (Nível - 1) * (Ganho + CON){{ talentAuto.vitalsBonuses.maxHpBonus > 0 ? ` + ${talentAuto.vitalsBonuses.maxHpBonus} Talentos` : '' }}</span>
           </div>
 
           <div class="summary-item">
@@ -2650,25 +2774,25 @@ const handleSave = () => {
           <div class="summary-item">
             <span class="summary-label">Defesa</span>
             <span class="summary-value">{{ vitals.defense }}</span>
-            <span class="summary-formula">10 + Mod. {{ specProfile.defense.useForInDefense ? 'Força' : 'Destreza' }} + Metade do Nível ({{ Math.floor(level / 2) }}) + Equip/Espec</span>
+            <span class="summary-formula">10 + Mod. {{ specProfile.defense.useForInDefense ? 'Força' : 'Destreza' }} + Metade do Nível ({{ Math.floor(level / 2) }}) + Equip/Espec{{ talentAuto.vitalsBonuses.defenseBonus > 0 ? `/Talento (+${talentAuto.vitalsBonuses.defenseBonus})` : '' }}</span>
           </div>
 
           <div class="summary-item">
             <span class="summary-label">Deslocamento</span>
             <span class="summary-value">{{ vitals.movement }} metros</span>
-            <span class="summary-formula">{{ isRestricted ? '12m base (Físico Abençoado)' : '9m base' }}{{ specProfile.movementDelta > 0 ? ` + ${specProfile.movementDelta}m Espec.` : '' }}</span>
+            <span class="summary-formula">{{ isRestricted ? '12m base (Físico Abençoado)' : '9m base' }}{{ talentAuto.vitalsBonuses.movementBonus > 0 ? ` + ${talentAuto.vitalsBonuses.movementBonus}m Talento` : '' }}{{ specProfile.movementDelta > 0 ? ` + ${specProfile.movementDelta}m Espec.` : '' }}</span>
           </div>
 
           <div class="summary-item">
             <span class="summary-label">Iniciativa</span>
             <span class="summary-value">{{ vitals.initiative >= 0 ? `+${vitals.initiative}` : vitals.initiative }}</span>
-            <span class="summary-formula">Mod. Destreza{{ specProfile.initiativeDelta > 0 ? ` + ${specProfile.initiativeDelta} Espec.` : '' }}</span>
+            <span class="summary-formula">Mod. Destreza{{ talentAuto.vitalsBonuses.initiativeBonus > 0 ? ` + ${talentAuto.vitalsBonuses.initiativeBonus} Talento` : '' }}{{ specProfile.initiativeDelta > 0 ? ` + ${specProfile.initiativeDelta} Espec.` : '' }}</span>
           </div>
 
           <div class="summary-item">
             <span class="summary-label">Integridade da Alma</span>
             <span class="summary-value">{{ vitals.maxHp }}</span>
-            <span class="summary-formula">Igual ao máximo de Pontos de Vida (p. 20)</span>
+            <span class="summary-formula">Igual ao máximo de Pontos de Vida (p. 20){{ talentAuto.vitalsBonuses.soulRdBonus > 0 ? ` · RD Alma ${talentAuto.vitalsBonuses.soulRdBonus}` : '' }}</span>
           </div>
         </div>
       </div>
@@ -2689,7 +2813,7 @@ const handleSave = () => {
 
         <div class="saving-throws-grid">
           <!-- FOR -->
-          <div class="st-item-card" :class="{ 'is-trained': savingThrows.forca.trained }">
+          <div class="st-item-card" :class="{ 'is-trained': talentAuto.savingThrowStates.forca.effectiveRank !== 'destreinado' }">
             <div class="st-item-top">
               <label class="st-checkbox-label">
                 <input v-model="savingThrows.forca.trained" type="checkbox" class="st-checkbox" />
@@ -2698,16 +2822,22 @@ const handleSave = () => {
               <span class="st-total">{{ getSavingThrowTotal('forca') >= 0 ? `+${getSavingThrowTotal('forca')}` : getSavingThrowTotal('forca') }}</span>
             </div>
             <div class="st-calc-row">
-              <span class="st-mod-sub">Mod: {{ modFor >= 0 ? `+${modFor}` : modFor }} {{ savingThrows.forca.trained ? `+ BT (+${calculatedTrainingBonus})` : '' }}</span>
+              <span class="st-mod-sub">
+                Mod: {{ modFor >= 0 ? `+${modFor}` : modFor }}
+                {{ talentAuto.savingThrowStates.forca.effectiveRank === 'mestre' ? `+ Mestre (+${calculatedTrainingBonus + Math.floor(calculatedTrainingBonus / 2)})` : talentAuto.savingThrowStates.forca.effectiveRank === 'treinado' ? `+ BT (+${calculatedTrainingBonus})` : '' }}
+              </span>
               <div class="st-other-box">
                 <label>Outros:</label>
                 <input v-model.number="savingThrows.forca.otherBonus" type="number" placeholder="0" class="st-other-input" />
               </div>
             </div>
+            <div v-if="talentAuto.savingThrowStates.forca.reasons.length > 0" class="st-talent-notes">
+              {{ talentAuto.savingThrowStates.forca.reasons.join(' · ') }}
+            </div>
           </div>
 
           <!-- DES -->
-          <div class="st-item-card" :class="{ 'is-trained': savingThrows.destreza.trained }">
+          <div class="st-item-card" :class="{ 'is-trained': talentAuto.savingThrowStates.destreza.effectiveRank !== 'destreinado' }">
             <div class="st-item-top">
               <label class="st-checkbox-label">
                 <input v-model="savingThrows.destreza.trained" type="checkbox" class="st-checkbox" />
@@ -2716,16 +2846,22 @@ const handleSave = () => {
               <span class="st-total">{{ getSavingThrowTotal('destreza') >= 0 ? `+${getSavingThrowTotal('destreza')}` : getSavingThrowTotal('destreza') }}</span>
             </div>
             <div class="st-calc-row">
-              <span class="st-mod-sub">Mod: {{ modDes >= 0 ? `+${modDes}` : modDes }} {{ savingThrows.destreza.trained ? `+ BT (+${calculatedTrainingBonus})` : '' }}</span>
+              <span class="st-mod-sub">
+                Mod: {{ modDes >= 0 ? `+${modDes}` : modDes }}
+                {{ talentAuto.savingThrowStates.destreza.effectiveRank === 'mestre' ? `+ Mestre (+${calculatedTrainingBonus + Math.floor(calculatedTrainingBonus / 2)})` : talentAuto.savingThrowStates.destreza.effectiveRank === 'treinado' ? `+ BT (+${calculatedTrainingBonus})` : '' }}
+              </span>
               <div class="st-other-box">
                 <label>Outros:</label>
                 <input v-model.number="savingThrows.destreza.otherBonus" type="number" placeholder="0" class="st-other-input" />
               </div>
             </div>
+            <div v-if="talentAuto.savingThrowStates.destreza.reasons.length > 0" class="st-talent-notes">
+              {{ talentAuto.savingThrowStates.destreza.reasons.join(' · ') }}
+            </div>
           </div>
 
           <!-- CON -->
-          <div class="st-item-card" :class="{ 'is-trained': savingThrows.constituicao.trained }">
+          <div class="st-item-card" :class="{ 'is-trained': talentAuto.savingThrowStates.constituicao.effectiveRank !== 'destreinado' }">
             <div class="st-item-top">
               <label class="st-checkbox-label">
                 <input v-model="savingThrows.constituicao.trained" type="checkbox" class="st-checkbox" />
@@ -2734,16 +2870,22 @@ const handleSave = () => {
               <span class="st-total">{{ getSavingThrowTotal('constituicao') >= 0 ? `+${getSavingThrowTotal('constituicao')}` : getSavingThrowTotal('constituicao') }}</span>
             </div>
             <div class="st-calc-row">
-              <span class="st-mod-sub">Mod: {{ modCon >= 0 ? `+${modCon}` : modCon }} {{ savingThrows.constituicao.trained ? `+ BT (+${calculatedTrainingBonus})` : '' }}</span>
+              <span class="st-mod-sub">
+                Mod: {{ modCon >= 0 ? `+${modCon}` : modCon }}
+                {{ talentAuto.savingThrowStates.constituicao.effectiveRank === 'mestre' ? `+ Mestre (+${calculatedTrainingBonus + Math.floor(calculatedTrainingBonus / 2)})` : talentAuto.savingThrowStates.constituicao.effectiveRank === 'treinado' ? `+ BT (+${calculatedTrainingBonus})` : '' }}
+              </span>
               <div class="st-other-box">
                 <label>Outros:</label>
                 <input v-model.number="savingThrows.constituicao.otherBonus" type="number" placeholder="0" class="st-other-input" />
               </div>
             </div>
+            <div v-if="talentAuto.savingThrowStates.constituicao.reasons.length > 0" class="st-talent-notes">
+              {{ talentAuto.savingThrowStates.constituicao.reasons.join(' · ') }}
+            </div>
           </div>
 
           <!-- INT -->
-          <div class="st-item-card" :class="{ 'is-trained': savingThrows.inteligencia.trained }">
+          <div class="st-item-card" :class="{ 'is-trained': talentAuto.savingThrowStates.inteligencia.effectiveRank !== 'destreinado' }">
             <div class="st-item-top">
               <label class="st-checkbox-label">
                 <input v-model="savingThrows.inteligencia.trained" type="checkbox" class="st-checkbox" />
@@ -2752,16 +2894,22 @@ const handleSave = () => {
               <span class="st-total">{{ getSavingThrowTotal('inteligencia') >= 0 ? `+${getSavingThrowTotal('inteligencia')}` : getSavingThrowTotal('inteligencia') }}</span>
             </div>
             <div class="st-calc-row">
-              <span class="st-mod-sub">Mod: {{ modInt >= 0 ? `+${modInt}` : modInt }} {{ savingThrows.inteligencia.trained ? `+ BT (+${calculatedTrainingBonus})` : '' }}</span>
+              <span class="st-mod-sub">
+                Mod: {{ modInt >= 0 ? `+${modInt}` : modInt }}
+                {{ talentAuto.savingThrowStates.inteligencia.effectiveRank === 'mestre' ? `+ Mestre (+${calculatedTrainingBonus + Math.floor(calculatedTrainingBonus / 2)})` : talentAuto.savingThrowStates.inteligencia.effectiveRank === 'treinado' ? `+ BT (+${calculatedTrainingBonus})` : '' }}
+              </span>
               <div class="st-other-box">
                 <label>Outros:</label>
                 <input v-model.number="savingThrows.inteligencia.otherBonus" type="number" placeholder="0" class="st-other-input" />
               </div>
             </div>
+            <div v-if="talentAuto.savingThrowStates.inteligencia.reasons.length > 0" class="st-talent-notes">
+              {{ talentAuto.savingThrowStates.inteligencia.reasons.join(' · ') }}
+            </div>
           </div>
 
           <!-- SAB -->
-          <div class="st-item-card" :class="{ 'is-trained': savingThrows.sabedoria.trained }">
+          <div class="st-item-card" :class="{ 'is-trained': talentAuto.savingThrowStates.sabedoria.effectiveRank !== 'destreinado' }">
             <div class="st-item-top">
               <label class="st-checkbox-label">
                 <input v-model="savingThrows.sabedoria.trained" type="checkbox" class="st-checkbox" />
@@ -2770,16 +2918,22 @@ const handleSave = () => {
               <span class="st-total">{{ getSavingThrowTotal('sabedoria') >= 0 ? `+${getSavingThrowTotal('sabedoria')}` : getSavingThrowTotal('sabedoria') }}</span>
             </div>
             <div class="st-calc-row">
-              <span class="st-mod-sub">Mod: {{ modSab >= 0 ? `+${modSab}` : modSab }} {{ savingThrows.sabedoria.trained ? `+ BT (+${calculatedTrainingBonus})` : '' }}</span>
+              <span class="st-mod-sub">
+                Mod: {{ modSab >= 0 ? `+${modSab}` : modSab }}
+                {{ talentAuto.savingThrowStates.sabedoria.effectiveRank === 'mestre' ? `+ Mestre (+${calculatedTrainingBonus + Math.floor(calculatedTrainingBonus / 2)})` : talentAuto.savingThrowStates.sabedoria.effectiveRank === 'treinado' ? `+ BT (+${calculatedTrainingBonus})` : '' }}
+              </span>
               <div class="st-other-box">
                 <label>Outros:</label>
                 <input v-model.number="savingThrows.sabedoria.otherBonus" type="number" placeholder="0" class="st-other-input" />
               </div>
             </div>
+            <div v-if="talentAuto.savingThrowStates.sabedoria.reasons.length > 0" class="st-talent-notes">
+              {{ talentAuto.savingThrowStates.sabedoria.reasons.join(' · ') }}
+            </div>
           </div>
 
           <!-- PRE -->
-          <div class="st-item-card" :class="{ 'is-trained': savingThrows.presenca.trained }">
+          <div class="st-item-card" :class="{ 'is-trained': talentAuto.savingThrowStates.presenca.effectiveRank !== 'destreinado' }">
             <div class="st-item-top">
               <label class="st-checkbox-label">
                 <input v-model="savingThrows.presenca.trained" type="checkbox" class="st-checkbox" />
@@ -2788,13 +2942,31 @@ const handleSave = () => {
               <span class="st-total">{{ getSavingThrowTotal('presenca') >= 0 ? `+${getSavingThrowTotal('presenca')}` : getSavingThrowTotal('presenca') }}</span>
             </div>
             <div class="st-calc-row">
-              <span class="st-mod-sub">Mod: {{ modPre >= 0 ? `+${modPre}` : modPre }} {{ savingThrows.presenca.trained ? `+ BT (+${calculatedTrainingBonus})` : '' }}</span>
+              <span class="st-mod-sub">
+                Mod: {{ modPre >= 0 ? `+${modPre}` : modPre }}
+                {{ talentAuto.savingThrowStates.presenca.effectiveRank === 'mestre' ? `+ Mestre (+${calculatedTrainingBonus + Math.floor(calculatedTrainingBonus / 2)})` : talentAuto.savingThrowStates.presenca.effectiveRank === 'treinado' ? `+ BT (+${calculatedTrainingBonus})` : '' }}
+              </span>
               <div class="st-other-box">
                 <label>Outros:</label>
                 <input v-model.number="savingThrows.presenca.otherBonus" type="number" placeholder="0" class="st-other-input" />
               </div>
             </div>
+            <div v-if="talentAuto.savingThrowStates.presenca.reasons.length > 0" class="st-talent-notes">
+              {{ talentAuto.savingThrowStates.presenca.reasons.join(' · ') }}
+            </div>
           </div>
+        </div>
+
+        <div v-if="talentAuto.trAgainstAptitudesBonus > 0 || talentAuto.trPenaltyResistBonus > 0 || talentAuto.vitalsBonuses.trainedInIntegrity" class="st-extra-chips-row">
+          <span v-if="talentAuto.vitalsBonuses.trainedInIntegrity" class="st-extra-chip">
+            Integridade: Treinado (Alma Inquebrável · RD Alma {{ talentAuto.vitalsBonuses.soulRdBonus }})
+          </span>
+          <span v-if="talentAuto.trAgainstAptitudesBonus > 0" class="st-extra-chip">
+            +{{ talentAuto.trAgainstAptitudesBonus }} TR vs Aptidões (Noção e Preparação)
+          </span>
+          <span v-if="talentAuto.trPenaltyResistBonus > 0" class="st-extra-chip">
+            +{{ talentAuto.trPenaltyResistBonus }} p/ resistir a redução de Defesa/TR (Guarda Infalível)
+          </span>
         </div>
       </div>
 
@@ -2840,8 +3012,20 @@ const handleSave = () => {
           <tbody>
             <tr v-for="sk in skills" :key="sk.id">
               <td class="font-semibold">
-                {{ sk.name }}
-                <span v-if="sk.requiresTraining" class="tag-req-train" title="Requer Treinamento">*</span>
+                <div>
+                  {{ sk.name }}
+                  <span v-if="sk.requiresTraining" class="tag-req-train" title="Requer Treinamento">*</span>
+                  <span
+                    v-if="talentAuto.getSkillState(sk.name, sk.training).upgradedByTalent"
+                    class="sk-talent-badge"
+                    :title="talentAuto.getSkillState(sk.name, sk.training).reasons.join(' · ')"
+                  >
+                    {{ talentAuto.getSkillState(sk.name, sk.training).effectiveTraining === 'especialista' ? 'Mestre (Talento)' : 'Treinada (Talento)' }}
+                  </span>
+                </div>
+                <div v-if="talentAuto.getSkillState(sk.name, sk.training).reasons.length > 0" class="sk-talent-hint">
+                  {{ talentAuto.getSkillState(sk.name, sk.training).reasons.join(' · ') }}
+                </div>
               </td>
               <td>
                 <span class="attr-tag">
@@ -3148,7 +3332,7 @@ const handleSave = () => {
 
             <div class="wp-stat-box">
               <span class="wp-stat-label">Alcance</span>
-              <span class="wp-stat-val">{{ wp.range || 'Corpo a corpo' }}</span>
+              <span class="wp-stat-val">{{ getEditorWeaponRange(wp) }}</span>
             </div>
           </div>
 
@@ -3227,8 +3411,8 @@ const handleSave = () => {
                 </div>
                 <span class="aptitude-level-badge">
                   Nível {{ aptitudes[apt.key] }}
-                  <template v-if="specProfile.aptitudeLevelBonuses[apt.key] > 0">
-                    (+{{ specProfile.aptitudeLevelBonuses[apt.key] }} Espec. → {{ effectiveAptitudes[apt.key] }})
+                  <template v-if="talentAuto.aptitudeBonuses[apt.key] > 0 || specProfile.aptitudeLevelBonuses[apt.key] > 0">
+                    ({{ talentAuto.aptitudeBonuses[apt.key] > 0 ? `+${talentAuto.aptitudeBonuses[apt.key]} Tal.` : '' }}{{ talentAuto.aptitudeBonuses[apt.key] > 0 && specProfile.aptitudeLevelBonuses[apt.key] > 0 ? ' ' : '' }}{{ specProfile.aptitudeLevelBonuses[apt.key] > 0 ? `+${specProfile.aptitudeLevelBonuses[apt.key]} Espec.` : '' }} → {{ effectiveAptitudes[apt.key] }})
                   </template>
                 </span>
               </div>
@@ -3473,14 +3657,22 @@ const handleSave = () => {
             <p class="section-desc">Crie técnicas inatas, habilidades herdadas, feitiços e aplicações da energia amaldiçoada.</p>
           </div>
 
-          <button 
-            v-if="!isRestricted" 
-            type="button" 
-            class="btn-action-primary" 
-            @click="showAddTechForm = !showAddTechForm"
-          >
-            {{ showAddTechForm ? 'Cancelar' : '+ Nova Técnica' }}
-          </button>
+          <div class="tech-header-actions">
+            <span v-if="!isRestricted && talentAuto.extraSpellsCount > 0" class="aptitude-total-pill" title="Afinidade com Técnica">
+              +{{ talentAuto.extraSpellsCount }} Feitiço(s) extras (Talento)
+            </span>
+            <span v-if="!isRestricted && talentAuto.extraSignatureSpellsCount > 0" class="aptitude-sub-pill" title="Familiaridade com Técnica">
+              +{{ talentAuto.extraSignatureSpellsCount }} Marca(s) Registrada(s) (-2 PE)
+            </span>
+            <button 
+              v-if="!isRestricted" 
+              type="button" 
+              class="btn-action-primary" 
+              @click="showAddTechForm = !showAddTechForm"
+            >
+              {{ showAddTechForm ? 'Cancelar' : '+ Nova Técnica' }}
+            </button>
+          </div>
         </div>
 
         <div v-if="isRestricted" class="restricted-notice">
@@ -3733,12 +3925,65 @@ const handleSave = () => {
                 <span class="talent-cat-tag" :class="sel.category">
                   {{ sel.category === 'origem' ? 'Origem' : 'Geral' }}
                 </span>
+                <span
+                  class="talent-auto-badge"
+                  :class="getTalentAutomationMeta(sel.talentId).status"
+                  :title="getTalentAutomationMeta(sel.talentId).detail"
+                >
+                  {{ getTalentAutomationMeta(sel.talentId).label }}
+                </span>
               </div>
               <button type="button" class="btn-remove" @click="removeTalent(sel.instanceId)" title="Remover talento">✕</button>
             </div>
-            <div v-if="sel.selectedOption" class="selected-option-pill">
-              Escolha: <strong>{{ sel.selectedOption }}</strong>
+
+            <div
+              v-if="getTalentDefById(sel.talentId) && getTalentChoiceOptions(getTalentDefById(sel.talentId)!).length > 0"
+              class="talent-inline-choices"
+            >
+              <div class="talent-choice-box">
+                <label class="choice-label">Opção / Foco:</label>
+                <select
+                  :value="sel.selectedOption || getTalentChoiceOptions(getTalentDefById(sel.talentId)!)[0]"
+                  class="field-select-sm"
+                  @change="handleSelectedPrimaryChoiceChange(sel, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option
+                    v-for="opt in getTalentChoiceOptions(getTalentDefById(sel.talentId)!)"
+                    :key="opt"
+                    :value="opt"
+                  >
+                    {{ opt }}
+                  </option>
+                </select>
+              </div>
+              <div
+                v-if="getTalentSecondaryChoices(sel.talentId, sel.selectedOption).length > 0"
+                class="talent-choice-box"
+              >
+                <label class="choice-label">2ª Escolha:</label>
+                <select v-model="sel.secondaryOption" class="field-select-sm">
+                  <option
+                    v-for="opt in getTalentSecondaryChoices(sel.talentId, sel.selectedOption)"
+                    :key="opt"
+                    :value="opt"
+                  >
+                    {{ opt }}
+                  </option>
+                </select>
+              </div>
             </div>
+            <div v-else-if="sel.selectedOption" class="selected-option-pill">
+              Escolha: <strong>{{ sel.selectedOption }}</strong>
+              <template v-if="sel.secondaryOption"> · <strong>{{ sel.secondaryOption }}</strong></template>
+            </div>
+
+            <div v-if="talentAuto.getTalentEffectSummary(sel)" class="talent-effect-pill">
+              ✓ {{ talentAuto.getTalentEffectSummary(sel) }}
+            </div>
+            <div v-else class="talent-manual-note">
+              {{ getTalentAutomationMeta(sel.talentId).detail }}
+            </div>
+
             <p class="talent-summary">{{ sel.summary }}</p>
           </div>
         </div>
@@ -3746,13 +3991,27 @@ const handleSave = () => {
         <div v-else class="empty-sub">
           Nenhum talento selecionado ainda. Escolha abaixo no catálogo de Talentos Gerais e de Origem.
         </div>
+
+        <div v-if="talentAuto.trackers.length > 0 || talentAuto.passiveChips.length > 0" class="talent-auto-overview">
+          <span class="tao-title">Efeitos &amp; Rastreadores Automatizados:</span>
+          <div v-if="talentAuto.trackers.length > 0" class="tao-trackers-row">
+            <div v-for="tr in talentAuto.trackers" :key="tr.talentId" class="tao-tracker-chip" :title="tr.detail">
+              <strong>{{ tr.title }}:</strong> {{ tr.value }}
+            </div>
+          </div>
+          <div v-if="talentAuto.passiveChips.length > 0" class="tao-chips-row">
+            <span v-for="(chip, idx) in talentAuto.passiveChips" :key="idx" class="tao-passive-chip">
+              {{ chip }}
+            </span>
+          </div>
+        </div>
       </div>
 
       <div class="talents-catalog-block">
         <div class="talents-toolbar">
           <div>
             <h2 class="section-title">Catálogo de Talentos (v1.1b)</h2>
-            <p class="section-desc">Consulte pré-requisitos, filtros e adicione os talentos ao personagem.</p>
+            <p class="section-desc">Consulte pré-requisitos, status de automação (Automatizado, Parcial ou Não automatizado) e adicione os talentos ao personagem.</p>
           </div>
           <div class="talents-controls">
             <input
@@ -3799,6 +4058,42 @@ const handleSave = () => {
           </button>
         </div>
 
+        <div class="talent-filter-pills talent-auto-filter-row">
+          <span class="taf-label">Status de Automação:</span>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentAutomationFilter === 'todos' }"
+            @click="talentAutomationFilter = 'todos'"
+          >
+            Todos ({{ OFFICIAL_TALENTS.length }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentAutomationFilter === 'auto' }"
+            @click="talentAutomationFilter = 'auto'"
+          >
+            Automatizados ({{ talentAutomationCounts.auto }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentAutomationFilter === 'partial' }"
+            @click="talentAutomationFilter = 'partial'"
+          >
+            Parciais ({{ talentAutomationCounts.partial }})
+          </button>
+          <button
+            type="button"
+            class="talent-filter-btn"
+            :class="{ active: talentAutomationFilter === 'manual' }"
+            @click="talentAutomationFilter = 'manual'"
+          >
+            Não automatizados ({{ talentAutomationCounts.manual }})
+          </button>
+        </div>
+
         <div class="talents-catalog-grid">
           <div
             v-for="talent in filteredTalents"
@@ -3812,6 +4107,13 @@ const handleSave = () => {
                 <div class="talent-badges-row">
                   <span class="talent-cat-tag" :class="talent.categoria">
                     {{ talent.categoria === 'origem' ? `Origem · ${talent.prerequisitos.origem}` : 'Talento Geral' }}
+                  </span>
+                  <span
+                    class="talent-auto-badge"
+                    :class="getTalentAutomationMeta(talent.id).status"
+                    :title="getTalentAutomationMeta(talent.id).detail"
+                  >
+                    {{ getTalentAutomationMeta(talent.id).label }}
                   </span>
                   <span v-if="talent.limite_adepto" class="talent-badge-adepto">Adepto (máx. 2)</span>
                   <span v-if="talent.repetivel?.permitido" class="talent-badge-repeat">Repetível</span>
@@ -3841,17 +4143,42 @@ const handleSave = () => {
 
             <p class="talent-summary">{{ talent.resumo }}</p>
 
-            <div v-if="getTalentChoiceOptions(talent).length > 0" class="talent-choice-box">
-              <label class="choice-label">Opção / Foco:</label>
-              <select
-                :value="pendingTalentChoices[talent.id] || getTalentChoiceOptions(talent)[0]"
-                class="field-select-sm"
-                @change="pendingTalentChoices[talent.id] = ($event.target as HTMLSelectElement).value"
+            <div class="talent-auto-detail-note" :class="getTalentAutomationMeta(talent.id).status">
+              {{ getTalentAutomationMeta(talent.id).detail }}
+            </div>
+
+            <div v-if="getTalentChoiceOptions(talent).length > 0" class="talent-choice-stack">
+              <div class="talent-choice-box">
+                <label class="choice-label">Opção / Foco:</label>
+                <select
+                  :value="pendingTalentChoices[talent.id] || getTalentChoiceOptions(talent)[0]"
+                  class="field-select-sm"
+                  @change="handlePendingPrimaryChoiceChange(talent.id, ($event.target as HTMLSelectElement).value)"
+                >
+                  <option v-for="opt in getTalentChoiceOptions(talent)" :key="opt" :value="opt">
+                    {{ opt }}
+                  </option>
+                </select>
+              </div>
+              <div
+                v-if="getTalentSecondaryChoices(talent.id, pendingTalentChoices[talent.id] || getTalentChoiceOptions(talent)[0]).length > 0"
+                class="talent-choice-box"
               >
-                <option v-for="opt in getTalentChoiceOptions(talent)" :key="opt" :value="opt">
-                  {{ opt }}
-                </option>
-              </select>
+                <label class="choice-label">2ª Escolha:</label>
+                <select
+                  :value="pendingSecondaryTalentChoices[talent.id] || getTalentSecondaryChoices(talent.id, pendingTalentChoices[talent.id] || getTalentChoiceOptions(talent)[0])[0]"
+                  class="field-select-sm"
+                  @change="pendingSecondaryTalentChoices[talent.id] = ($event.target as HTMLSelectElement).value"
+                >
+                  <option
+                    v-for="opt in getTalentSecondaryChoices(talent.id, pendingTalentChoices[talent.id] || getTalentChoiceOptions(talent)[0])"
+                    :key="opt"
+                    :value="opt"
+                  >
+                    {{ opt }}
+                  </option>
+                </select>
+              </div>
             </div>
           </div>
         </div>
@@ -3917,6 +4244,9 @@ const handleSave = () => {
           <span class="inv-metric-lbl">Ganho por Grau ({{ calculatedGrade }})</span>
           <span class="inv-metric-val grade-val">{{ currentGradeBudget.resumo }}</span>
           <span class="inv-metric-sub">Conjunto gratuito de equipamentos por missão</span>
+          <span v-if="talentAuto.rewardBudgetBonuses.length > 0" class="inv-talent-budget-bonus">
+            + Dedicação Recompensadora: {{ talentAuto.rewardBudgetBonuses.map(r => `${r.qtd}× Custo ${r.custo}`).join(' e ') }}
+          </span>
         </div>
       </div>
 
@@ -3929,10 +4259,16 @@ const handleSave = () => {
         Penalidade aplicada: <strong>-5 na Defesa</strong> e <strong>-4,5m no Deslocamento</strong>.
       </div>
 
-      <div v-if="equippedEffects.activeDescriptions.length > 0" class="active-equip-bar">
+      <div v-if="equippedEffects.activeDescriptions.length > 0 || talentAuto.vitalsBonuses.shieldExtraRdBonus > 0 || talentAuto.vitalsBonuses.ignoreShieldDexPenalty" class="active-equip-bar">
         <span class="ae-title">Efeitos de Equipamentos Equipados:</span>
         <span v-for="(desc, idx) in equippedEffects.activeDescriptions" :key="idx" class="ae-chip">
           {{ desc }}
+        </span>
+        <span v-if="talentAuto.vitalsBonuses.shieldExtraRdBonus > 0" class="ae-chip">
+          Mestre Defensivo: +{{ talentAuto.vitalsBonuses.shieldExtraRdBonus }} RD no escudo
+        </span>
+        <span v-if="talentAuto.vitalsBonuses.ignoreShieldDexPenalty" class="ae-chip">
+          Téc. Defensivas de Escudo: Penalidade de DES do escudo zerada
         </span>
         <span v-if="equippedEffects.dexPenalty !== 0" class="ae-chip penalty">
           Penalidade em perícias de DES: {{ equippedEffects.dexPenalty }}
@@ -6887,5 +7223,192 @@ const handleSave = () => {
 
 .btn-prog-levelup:hover {
   background-color: #b45309;
+}
+
+/* Automação de Talentos */
+.talent-auto-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.14rem 0.48rem;
+  border-radius: 4px;
+  border: 1px solid transparent;
+}
+
+.talent-auto-badge.auto {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+.talent-auto-badge.partial {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.38);
+  color: #fcd34d;
+}
+
+.talent-auto-badge.manual {
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.32);
+  color: #cbd5e1;
+}
+
+.talent-auto-filter-row {
+  align-items: center;
+  margin-top: -0.5rem;
+}
+
+.taf-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--color-text-subtle);
+  margin-right: 0.2rem;
+}
+
+.talent-effect-pill {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  border-radius: 6px;
+  padding: 0.28rem 0.58rem;
+}
+
+.talent-manual-note,
+.talent-auto-detail-note {
+  font-size: 0.74rem;
+  line-height: 1.4;
+  border-radius: 5px;
+  padding: 0.28rem 0.55rem;
+}
+
+.talent-manual-note,
+.talent-auto-detail-note.manual {
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.talent-auto-detail-note.auto {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.22);
+}
+
+.talent-auto-detail-note.partial {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.22);
+}
+
+.talent-inline-choices,
+.talent-choice-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: auto;
+}
+
+.talent-auto-overview {
+  margin-top: 1.15rem;
+  padding: 0.85rem 1rem;
+  background: var(--color-bg-base);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.tao-title {
+  font-size: 0.78rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #6ee7b7;
+}
+
+.tao-trackers-row,
+.tao-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.tao-tracker-chip {
+  font-size: 0.76rem;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: 6px;
+  padding: 0.24rem 0.6rem;
+}
+
+.tao-passive-chip {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 5px;
+  padding: 0.2rem 0.52rem;
+}
+
+.st-talent-notes {
+  margin-top: 0.35rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #6ee7b7;
+}
+
+.st-extra-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.9rem;
+}
+
+.st-extra-chip {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  border-radius: 6px;
+  padding: 0.24rem 0.6rem;
+}
+
+.sk-talent-badge {
+  display: inline-block;
+  margin-left: 0.4rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+  border-radius: 4px;
+  padding: 0.08rem 0.4rem;
+}
+
+.sk-talent-hint {
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: #6ee7b7;
+  margin-top: 0.15rem;
+}
+
+.tech-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.inv-talent-budget-bonus {
+  display: block;
+  margin-top: 0.3rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #6ee7b7;
 }
 </style>

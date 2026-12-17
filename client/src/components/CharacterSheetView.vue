@@ -23,6 +23,12 @@ import {
   resolveSpecTechniqueProfile,
   adjustCriticalString
 } from '../utils/specializationAutomation';
+import { getTalentAutomationMeta } from '../data/talents';
+import {
+  computeTalentAutomation,
+  stepDamageDice,
+  addDamageDiceCount
+} from '../utils/talentAutomation';
 import {
   APTITUDE_SIGLA_BY_KEY,
   APTITUDE_CATEGORY_LABELS,
@@ -169,17 +175,6 @@ const {
 // Local rollLog mirrored for in-sheet feed
 const rollLog = ref<{ label: string; text: string; total: number; isCrit?: boolean }[]>([]);
 
-const rollDice = (diceStr: string, label: string) => {
-  const entry = diceRollerFormula(diceStr, label, 'personalizado');
-  rollLog.value.unshift({
-    label: entry.label,
-    text: entry.breakdown,
-    total: entry.total,
-    isCrit: entry.isCrit
-  });
-  if (rollLog.value.length > 5) rollLog.value.pop();
-};
-
 const rollD20 = (bonus: number, label: string, category: 'pericia' | 'atributo' | 'salvaguarda' = 'atributo') => {
   const entry = diceRollerD20(bonus, label, category);
   rollLog.value.unshift({
@@ -261,21 +256,68 @@ const effectiveSpecId = computed(() =>
   resolveSpecId(props.sheet.build.specialization || '', props.sheet.build.isRestricted)
 );
 
+const talentBaselineAuto = computed(() =>
+  computeTalentAutomation({
+    level: props.sheet.progression.level,
+    grade: props.sheet.progression.grade,
+    specializationId: effectiveSpecId.value,
+    specializationName: props.sheet.build.specialization || '',
+    isRestricted: props.sheet.build.isRestricted,
+    baseAttributes: props.sheet.attributes,
+    baseSkills: props.sheet.skills || [],
+    baseSavingThrows: props.sheet.savingThrows,
+    baseAptitudes: props.sheet.aptitudes || DEFAULT_APTITUDE_LEVELS,
+    selectedTalents: props.sheet.talents || [],
+    weapons: props.sheet.weapons || [],
+    inventory: props.sheet.inventory || []
+  })
+);
+
+const talentRuntimeAuto = computed(() =>
+  computeTalentAutomation({
+    level: props.sheet.progression.level,
+    grade: props.sheet.progression.grade,
+    specializationId: effectiveSpecId.value,
+    specializationName: props.sheet.build.specialization || '',
+    isRestricted: props.sheet.build.isRestricted,
+    baseAttributes: props.sheet.attributes,
+    baseSkills: props.sheet.skills || [],
+    baseSavingThrows: props.sheet.savingThrows,
+    baseAptitudes: aptitudes.value,
+    selectedTalents: props.sheet.talents || [],
+    weapons: localWeapons.value,
+    inventory: localInventory.value
+  })
+);
+
+const specBaselineContext = computed(() => ({
+  level: props.sheet.progression.level,
+  trainingBonus: props.sheet.progression.trainingBonus,
+  specializationId: effectiveSpecId.value,
+  isRestricted: props.sheet.build.isRestricted,
+  attributes: { ...talentBaselineAuto.value.effectiveAttributes },
+  selectedAbilities: props.sheet.specializationAbilities || [],
+  choices: props.sheet.specializationChoices,
+  weapons: props.sheet.weapons || [],
+  inventory: props.sheet.inventory || [],
+  skills: talentBaselineAuto.value.effectiveSkills
+}));
+
 const specLiveContext = computed(() => ({
   level: props.sheet.progression.level,
   trainingBonus: props.sheet.progression.trainingBonus,
   specializationId: effectiveSpecId.value,
   isRestricted: props.sheet.build.isRestricted,
-  attributes: props.sheet.attributes,
+  attributes: { ...talentRuntimeAuto.value.effectiveAttributes },
   selectedAbilities: props.sheet.specializationAbilities || [],
   choices: props.sheet.specializationChoices,
   weapons: localWeapons.value,
   inventory: localInventory.value,
-  skills: props.sheet.skills
+  skills: talentRuntimeAuto.value.effectiveSkills
 }));
 
 const specBaselineProfile = computed(() =>
-  resolveSpecializationProfile(specLiveContext.value, {})
+  resolveSpecializationProfile(specBaselineContext.value, {})
 );
 
 const specRuntimeProfile = computed(() =>
@@ -286,12 +328,13 @@ const effectiveAttributes = computed(() => specRuntimeProfile.value.effectiveAtt
 
 const effectiveAptitudes = computed<AptitudeLevels>(() => {
   const b = specRuntimeProfile.value.aptitudeLevelBonuses;
+  const tb = talentRuntimeAuto.value.aptitudeBonuses;
   return {
-    aura: Math.min(5, (Number(aptitudes.value.aura) || 0) + (b.aura || 0)),
-    controleLeitura: Math.min(5, (Number(aptitudes.value.controleLeitura) || 0) + (b.controleLeitura || 0)),
-    barreira: Math.min(5, (Number(aptitudes.value.barreira) || 0) + (b.barreira || 0)),
-    dominio: Math.min(5, (Number(aptitudes.value.dominio) || 0) + (b.dominio || 0)),
-    energiaReversa: Math.min(5, (Number(aptitudes.value.energiaReversa) || 0) + (b.energiaReversa || 0))
+    aura: Math.min(5, (Number(aptitudes.value.aura) || 0) + (b.aura || 0) + (tb.aura || 0)),
+    controleLeitura: Math.min(5, (Number(aptitudes.value.controleLeitura) || 0) + (b.controleLeitura || 0) + (tb.controleLeitura || 0)),
+    barreira: Math.min(5, (Number(aptitudes.value.barreira) || 0) + (b.barreira || 0) + (tb.barreira || 0)),
+    dominio: Math.min(5, (Number(aptitudes.value.dominio) || 0) + (b.dominio || 0) + (tb.dominio || 0)),
+    energiaReversa: Math.min(5, (Number(aptitudes.value.energiaReversa) || 0) + (b.energiaReversa || 0) + (tb.energiaReversa || 0))
   };
 });
 
@@ -312,13 +355,17 @@ const defensiveSummary = computed(() =>
 );
 
 const runtimeDefenseDelta = computed(
-  () => specRuntimeProfile.value.defense.defenseBonus - specBaselineProfile.value.defense.defenseBonus
+  () =>
+    (specRuntimeProfile.value.defense.defenseBonus - specBaselineProfile.value.defense.defenseBonus) +
+    (talentRuntimeAuto.value.vitalsBonuses.defenseBonus - talentBaselineAuto.value.vitalsBonuses.defenseBonus)
 );
 const runtimeMovementDelta = computed(
   () => specRuntimeProfile.value.movementDelta - specBaselineProfile.value.movementDelta
 );
 const runtimeRdDelta = computed(
-  () => specRuntimeProfile.value.defense.generalRd - specBaselineProfile.value.defense.generalRd
+  () =>
+    (specRuntimeProfile.value.defense.generalRd - specBaselineProfile.value.defense.generalRd) +
+    (talentRuntimeAuto.value.vitalsBonuses.shieldExtraRdBonus - talentBaselineAuto.value.vitalsBonuses.shieldExtraRdBonus)
 );
 const runtimeAttentionDelta = computed(
   () => specRuntimeProfile.value.attentionDelta - specBaselineProfile.value.attentionDelta
@@ -338,7 +385,9 @@ const totalDisplayAttention = computed(
 );
 const totalDisplayInitiative = computed(() =>
   props.sheet.status.initiative ??
-  (calculateModifier(effectiveAttributes.value.destreza) + specRuntimeProfile.value.initiativeDelta)
+  (calculateModifier(effectiveAttributes.value.destreza) +
+    talentRuntimeAuto.value.vitalsBonuses.initiativeBonus +
+    specRuntimeProfile.value.initiativeDelta)
 );
 
 const hasCombatAptitudes = computed(() => {
@@ -898,9 +947,14 @@ const useTechnique = (tech: Technique) => {
   if (dirty) emitSheetUpdateDebounced();
 };
 
+const getSkillEffectiveState = (sk: Skill) => {
+  return talentRuntimeAuto.value.getSkillState(sk.name, sk.training);
+};
+
 const getSkillBonus = (sk: Skill) => {
   const attrScore = effectiveAttributes.value[sk.attribute] ?? 10;
-  let extra = (sk.otherBonus || 0) + specRuntimeProfile.value.allSkillBonus;
+  const tSkill = getSkillEffectiveState(sk);
+  let extra = (sk.otherBonus || 0) + tSkill.autoBonus + specRuntimeProfile.value.allSkillBonus;
   if (specRuntimeProfile.value.skillBonuses[sk.name]) {
     extra += specRuntimeProfile.value.skillBonuses[sk.name];
   }
@@ -916,9 +970,9 @@ const getSkillBonus = (sk: Skill) => {
     extra += aptitudeRuntime.value.estimuloMuscularSkillPe * mult;
   }
   const effectiveTraining =
-    sk.training === 'destreinado' && specRuntime.value.versatilidadeSuporteActive
+    tSkill.effectiveTraining === 'destreinado' && specRuntime.value.versatilidadeSuporteActive
       ? 'treinado'
-      : sk.training;
+      : tSkill.effectiveTraining;
   return calculateSkillBonus(attrScore, effectiveTraining, props.sheet.progression.trainingBonus, extra);
 };
 
@@ -935,7 +989,10 @@ const rollSkill = (sk: Skill) => {
     aptitudeRuntime.value.estimuloMuscularSkillPe = 0;
     consumed = true;
   }
-  if (sk.training === 'destreinado' && specRuntime.value.versatilidadeSuporteActive) {
+  if (
+    getSkillEffectiveState(sk).effectiveTraining === 'destreinado' &&
+    specRuntime.value.versatilidadeSuporteActive
+  ) {
     specRuntime.value.versatilidadeSuporteActive = false;
     consumed = true;
   }
@@ -943,15 +1000,33 @@ const rollSkill = (sk: Skill) => {
 };
 
 // Testes de Resistência (Salvaguardas)
+const getSavingThrowState = (attr: AttributeName) => {
+  return talentRuntimeAuto.value.savingThrowStates[attr];
+};
+
 const getSavingThrowBonus = (attr: AttributeName) => {
   const score = effectiveAttributes.value[attr] ?? 10;
   const cfg = props.sheet.savingThrows?.[attr] || { trained: false, otherBonus: 0 };
-  const extra = (Number(cfg.otherBonus) || 0) + (specRuntimeProfile.value.savingThrowBonuses[attr] || 0);
-  return calculateSavingThrowBonus(score, cfg.trained, props.sheet.progression.trainingBonus, extra);
+  const stState = getSavingThrowState(attr);
+  const rankTrained = stState.effectiveRank !== 'destreinado';
+  const masterBonus = stState.effectiveRank === 'mestre'
+    ? Math.floor((props.sheet.progression.trainingBonus || 2) / 2)
+    : 0;
+  const extra =
+    (Number(cfg.otherBonus) || 0) +
+    (specRuntimeProfile.value.savingThrowBonuses[attr] || 0) +
+    stState.autoBonus +
+    stState.shieldBonus +
+    masterBonus;
+  return calculateSavingThrowBonus(score, rankTrained, props.sheet.progression.trainingBonus, extra);
 };
 
 const isSavingThrowTrained = (attr: AttributeName) => {
-  return !!props.sheet.savingThrows?.[attr]?.trained;
+  return getSavingThrowState(attr).effectiveRank !== 'destreinado';
+};
+
+const isSavingThrowMaster = (attr: AttributeName) => {
+  return getSavingThrowState(attr).effectiveRank === 'mestre';
 };
 
 const rollSavingThrow = (attr: AttributeName, label: string, bonusExtra: number = 0) => {
@@ -1437,22 +1512,43 @@ const getWeaponProfile = (weapon: Weapon) => {
     specRuntime.value,
     specRuntimeProfile.value
   );
+  const talProf = talentRuntimeAuto.value.getWeaponModifiers(weapon);
+
+  let effectiveDamageDice = specWep.effectiveDamageDice;
+  if (talProf.diceStepDelta > 0) {
+    effectiveDamageDice = stepDamageDice(effectiveDamageDice, talProf.diceStepDelta);
+  }
+  if (talProf.extraDiceCount > 0) {
+    effectiveDamageDice = addDamageDiceCount(effectiveDamageDice, talProf.extraDiceCount);
+  }
+
   return {
     ...aptProf,
     specWep,
-    effectiveDamageDice: specWep.effectiveDamageDice,
+    talProf,
+    effectiveDamageDice,
     extraAttackDice: specWep.extraAttackDice,
     extraDice: [...specWep.extraDice, ...aptProf.extraDice],
-    attackBonusDelta: aptProf.attackBonusDelta + specWep.attackBonusDelta,
-    flatDamageDelta: aptProf.flatDamageDelta + specWep.flatDamageDelta,
+    attackBonusDelta: aptProf.attackBonusDelta + specWep.attackBonusDelta + talProf.attackBonus,
+    flatDamageDelta: aptProf.flatDamageDelta + specWep.flatDamageDelta + talProf.damageBonus,
     effectiveCritical: adjustCriticalString(weapon.critical, specWep.critMarginReduction),
     extraCritDiceCount: specWep.extraCritDiceCount,
     advantageMode: specWep.advantageMode,
     activeChips: [
       ...specWep.activeChips.map(c => ({ key: c.id, label: c.label })),
+      ...talProf.reasons.map((n, i) => ({ key: `tal-${i}-${n}`, label: n })),
       ...aptProf.activeChips.map(c => ({ key: c.aptitudeId, label: c.label }))
     ]
   };
+};
+
+const getWeaponRange = (weapon: Weapon) => {
+  const baseRange = weapon.range || 'Corpo a corpo';
+  const prof = getWeaponProfile(weapon);
+  if (prof.talProf.extraRangeMeters > 0) {
+    return `${baseRange} (+${prof.talProf.extraRangeMeters}m)`;
+  }
+  return baseRange;
 };
 
 const unarmedProfile = computed(() => getWeaponProfile(unarmedWeaponStub.value));
@@ -1647,7 +1743,11 @@ const carryLimit = computed(() =>
   )
 );
 const overloadState = computed(() => getOverloadState(usedSpaces.value, carryLimit.value));
-const equippedEffects = computed(() => calculateEquippedEffects(localInventory.value));
+const equippedEffects = computed(() =>
+  calculateEquippedEffects(localInventory.value, {
+    ignoreShieldDexPenalty: talentRuntimeAuto.value.vitalsBonuses.ignoreShieldDexPenalty
+  })
+);
 const gradeBudget = computed(
   () => GRADE_EQUIPMENT_BUDGET[props.sheet.progression.grade] || GRADE_EQUIPMENT_BUDGET['Quarto Grau']
 );
@@ -1812,7 +1912,9 @@ const quickCatalogEntries = computed(() => {
         cost: wp.cost,
         summary: `${wp.damageDice} (${wp.damageType}) · Crítico ${wp.critical} · ${wp.range}`,
         onAdd: () => {
-          const { weaponKind: _wk, tier: _t, ...weaponFields } = wp;
+          const weaponFields = { ...wp } as Partial<typeof wp>;
+          delete weaponFields.weaponKind;
+          delete weaponFields.tier;
           localWeapons.value.push({
             id: `wp-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
             ...JSON.parse(JSON.stringify(weaponFields)),
@@ -1908,7 +2010,9 @@ function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): Deboun
 }
 
 const emitSheetUpdateDebounced = debounce(() => {
-  const prevEquip = calculateEquippedEffects(props.sheet.inventory || []);
+  const prevEquip = calculateEquippedEffects(props.sheet.inventory || [], {
+    ignoreShieldDexPenalty: talentBaselineAuto.value.vitalsBonuses.ignoreShieldDexPenalty
+  });
   const prevUsed = calculateUsedSpaces(props.sheet.weapons || [], props.sheet.inventory || []);
   const prevOverload = getOverloadState(
     prevUsed,
@@ -1924,6 +2028,13 @@ const emitSheetUpdateDebounced = debounce(() => {
   const prevAuraMacica = prevHasAuraMacica ? (Number(props.sheet.aptitudes?.aura) || 0) : 0;
   const nextAuraMacica = prevHasAuraMacica ? (Number(aptitudes.value.aura) || 0) : 0;
 
+  const talentDefDelta =
+    talentRuntimeAuto.value.vitalsBonuses.defenseBonus -
+    talentBaselineAuto.value.vitalsBonuses.defenseBonus;
+  const talentRdDelta =
+    talentRuntimeAuto.value.vitalsBonuses.shieldExtraRdBonus -
+    talentBaselineAuto.value.vitalsBonuses.shieldExtraRdBonus;
+
   const updatedMaxHp = Math.max(
     1,
     props.sheet.status.maxHp + (nextEquip.maxHpBonus - prevEquip.maxHpBonus)
@@ -1933,7 +2044,8 @@ const emitSheetUpdateDebounced = debounce(() => {
     props.sheet.status.defense +
       (nextEquip.defenseBonus - prevEquip.defenseBonus) +
       (nextOverload.defensePenalty - prevOverload.defensePenalty) +
-      (nextAuraMacica - prevAuraMacica)
+      (nextAuraMacica - prevAuraMacica) +
+      talentDefDelta
   );
   const updatedMovement = Math.max(
     0,
@@ -1941,7 +2053,7 @@ const emitSheetUpdateDebounced = debounce(() => {
   );
   const updatedRd = Math.max(
     0,
-    props.sheet.status.damageReduction + (nextEquip.rdBonus - prevEquip.rdBonus)
+    props.sheet.status.damageReduction + (nextEquip.rdBonus - prevEquip.rdBonus) + talentRdDelta
   );
 
   emit('update-sheet', {
@@ -2109,18 +2221,33 @@ const handleLevelUp = (targetLevel: number) => {
   const nextExperience = Math.max(previousXp, minXpForLevel);
   const xpWasSynced = nextExperience > previousXp;
 
+  const nextTalentAuto = computeTalentAutomation({
+    level: nextLevel,
+    grade: nextGrade,
+    specializationId: effectiveSpecId.value,
+    specializationName: props.sheet.build.specialization || '',
+    isRestricted: props.sheet.build.isRestricted,
+    baseAttributes: props.sheet.attributes,
+    baseSkills: props.sheet.skills || [],
+    baseSavingThrows: props.sheet.savingThrows,
+    baseAptitudes: aptitudes.value,
+    selectedTalents: props.sheet.talents || [],
+    weapons: localWeapons.value,
+    inventory: localInventory.value
+  });
+
   const nextSpecProfile = resolveSpecializationProfile(
     {
       level: nextLevel,
       trainingBonus: nextTrainingBonus,
       specializationId: effectiveSpecId.value,
       isRestricted: props.sheet.build.isRestricted,
-      attributes: props.sheet.attributes,
+      attributes: { ...nextTalentAuto.effectiveAttributes },
       selectedAbilities: props.sheet.specializationAbilities || [],
       choices: props.sheet.specializationChoices,
       weapons: localWeapons.value,
       inventory: localInventory.value,
-      skills: props.sheet.skills
+      skills: nextTalentAuto.effectiveSkills
     },
     {}
   );
@@ -2150,11 +2277,6 @@ const handleLevelUp = (targetLevel: number) => {
     hpSwapDelta = nextLevel * (cappedAlt - effModCon);
   }
 
-  const sheetTalents = props.sheet.talents || [];
-  const hasRobustez = sheetTalents.some(t => t.talentId === 'robustez-aprimorada');
-  const hasMobilidade = sheetTalents.some(t => t.talentId === 'tecnicas-de-mobilidade');
-  const hasReacaoRapida = sheetTalents.some(t => t.talentId === 'tecnicas-de-reacao-rapida');
-  const hasAtencaoInfalivel = sheetTalents.some(t => t.talentId === 'atencao-infalivel');
   const hasAuraMacica =
     !props.sheet.build.isRestricted &&
     localSelectedAptitudes.value.some(a => a.aptitudeId === 'aura-macica');
@@ -2163,18 +2285,22 @@ const handleLevelUp = (targetLevel: number) => {
     localSelectedAptitudes.value.some(a => a.aptitudeId === 'raio-negro');
   const nextAuraLevel = Math.min(
     5,
-    (Number(aptitudes.value.aura) || 0) + (nextSpecProfile.aptitudeLevelBonuses.aura || 0)
+    (Number(aptitudes.value.aura) || 0) +
+      (nextSpecProfile.aptitudeLevelBonuses.aura || 0) +
+      (nextTalentAuto.aptitudeBonuses.aura || 0)
   );
   const auraMacicaBonus = hasAuraMacica ? nextAuraLevel : 0;
   const raioNegroPeBonus = hasRaioNegro ? nextLevel : 0;
-  const equipBonus = equippedEffects.value;
+  const equipBonus = calculateEquippedEffects(localInventory.value, {
+    ignoreShieldDexPenalty: nextTalentAuto.vitalsBonuses.ignoreShieldDexPenalty
+  });
   const overload = overloadState.value;
   const defSwapDelta = nextSpecProfile.defense.useForInDefense ? effModFor - effModDes : 0;
 
   const nextMaxHp = Math.max(
     1,
     base.maxHp +
-      (hasRobustez ? nextLevel : 0) +
+      nextTalentAuto.vitalsBonuses.maxHpBonus +
       equipBonus.maxHpBonus +
       nextSpecProfile.maxHpDelta +
       hpSwapDelta
@@ -2187,23 +2313,48 @@ const handleLevelUp = (targetLevel: number) => {
       overload.defensePenalty +
       auraMacicaBonus +
       defSwapDelta +
-      nextSpecProfile.defense.defenseBonus
+      nextSpecProfile.defense.defenseBonus +
+      nextTalentAuto.vitalsBonuses.defenseBonus
   );
   const nextMovement = Math.max(
     0,
-    base.movement + (hasMobilidade ? 3 : 0) + overload.movementPenalty + nextSpecProfile.movementDelta
+    base.movement +
+      nextTalentAuto.vitalsBonuses.movementBonus +
+      overload.movementPenalty +
+      nextSpecProfile.movementDelta
   );
   const nextRd = Math.max(
     0,
-    base.damageReduction + equipBonus.rdBonus + nextSpecProfile.defense.generalRd
+    base.damageReduction +
+      equipBonus.rdBonus +
+      nextTalentAuto.vitalsBonuses.shieldExtraRdBonus +
+      nextSpecProfile.defense.generalRd
   );
-  const nextInitiative = base.initiative + (hasReacaoRapida ? 5 : 0) + nextSpecProfile.initiativeDelta;
+  const nextInitiative =
+    base.initiative +
+    nextTalentAuto.vitalsBonuses.initiativeBonus +
+    nextSpecProfile.initiativeDelta;
 
   const percepcaoSkill = (props.sheet.skills || []).find(s => s.name === 'Percepção');
-  const percepcaoBonus = percepcaoSkill
-    ? calculateSkillBonus(eff.sabedoria, percepcaoSkill.training, nextTrainingBonus, percepcaoSkill.otherBonus || 0)
+  const percepcaoState = percepcaoSkill
+    ? nextTalentAuto.getSkillState(percepcaoSkill.name, percepcaoSkill.training)
+    : null;
+  const percepcaoBonus = percepcaoSkill && percepcaoState
+    ? calculateSkillBonus(
+        eff.sabedoria,
+        percepcaoState.effectiveTraining,
+        nextTrainingBonus,
+        (percepcaoSkill.otherBonus || 0) +
+          percepcaoState.autoBonus +
+          (nextSpecProfile.skillBonuses['Percepção'] || 0) +
+          nextSpecProfile.allSkillBonus
+      )
     : calculateModifier(eff.sabedoria);
-  const nextAttention = 10 + percepcaoBonus + (hasAtencaoInfalivel ? 5 : 0) + nextSpecProfile.attentionDelta;
+  const nextAttention =
+    10 +
+    percepcaoBonus +
+    nextTalentAuto.vitalsBonuses.attentionBonus +
+    nextSpecProfile.attentionDelta;
 
   const hpGain = nextMaxHp - props.sheet.status.maxHp;
   const peGain = nextMaxPe - props.sheet.status.maxPe;
@@ -2332,7 +2483,7 @@ const printSummary = computed<PrintSheetSummary | null>(() => {
         ),
         damageType: w.damageType,
         critical: prof.effectiveCritical || w.critical,
-        range: w.range,
+        range: getWeaponRange(w),
         properties: w.properties,
         equipped: w.equipped
       };
@@ -2385,7 +2536,10 @@ const printSummary = computed<PrintSheetSummary | null>(() => {
     spellSaveDC: spellSaveDC.value,
     rdNotes: [
       ...defensiveSummary.value.notes,
-      ...specRuntimeProfile.value.defense.rdNotes
+      ...specRuntimeProfile.value.defense.rdNotes,
+      ...(talentRuntimeAuto.value.vitalsBonuses.soulRdBonus > 0
+        ? [`Alma: RD ${talentRuntimeAuto.value.vitalsBonuses.soulRdBonus}`]
+        : [])
     ],
     savingThrows: PRINT_ATTR_META.map(m => ({
       attr: m.attr,
@@ -2398,7 +2552,7 @@ const printSummary = computed<PrintSheetSummary | null>(() => {
       id: sk.id,
       name: sk.name,
       attrAbbr: PRINT_ATTR_ABBR[sk.attribute] || 'FOR',
-      training: sk.training,
+      training: getSkillEffectiveState(sk).effectiveTraining,
       bonus: getSkillBonus(sk)
     })),
     attacks,
@@ -2665,8 +2819,11 @@ onUnmounted(() => {
             :style="{ width: `${sheet.status.maxPe > 0 ? Math.min(100, (currentPe / sheet.status.maxPe) * 100) : 0}%` }"
           ></div>
         </div>
-        <div v-if="defensiveSummary.notes.length > 0 || specRuntimeProfile.defense.rdNotes.length > 0 || totalDisplayRd > 0" class="rd-summary-row">
+        <div v-if="defensiveSummary.notes.length > 0 || specRuntimeProfile.defense.rdNotes.length > 0 || talentRuntimeAuto.vitalsBonuses.soulRdBonus > 0 || totalDisplayRd > 0" class="rd-summary-row">
           <span v-if="totalDisplayRd > 0" class="rd-chip">RD Geral: {{ totalDisplayRd }}</span>
+          <span v-if="talentRuntimeAuto.vitalsBonuses.soulRdBonus > 0" class="rd-chip rd-chip-talent">
+            ✨ Alma: RD {{ talentRuntimeAuto.vitalsBonuses.soulRdBonus }}
+          </span>
           <span v-for="(note, idx) in defensiveSummary.notes" :key="`apt-rd-${idx}`" class="rd-chip rd-chip-apt">
             🛡️ {{ note }}
           </span>
@@ -2817,106 +2974,24 @@ onUnmounted(() => {
 
     <!-- 6 Attributes Row (#10 & p. 17-18) -->
     <div class="attributes-grid-interactive">
-      <div 
-        class="attr-card-roll" 
-        title="Clique para rolar teste de FORÇA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(effectiveAttributes.forca), `Teste de FORÇA`, 'atributo')"
+      <div
+        v-for="item in PRINT_ATTR_META"
+        :key="item.attr"
+        class="attr-card-roll"
+        :title="`Clique para rolar teste de ${item.label.toUpperCase()} (1d20 + modificador)`"
+        @click="rollD20(calculateModifier(effectiveAttributes[item.attr]), `Teste de ${item.label.toUpperCase()}`, 'atributo')"
       >
         <div class="attr-header-row">
-          <span class="attr-abbr">FOR</span>
+          <span class="attr-abbr">{{ item.abbr }}</span>
           <svg class="attr-dice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(effectiveAttributes.forca) >= 0 ? `+${calculateModifier(effectiveAttributes.forca)}` : calculateModifier(effectiveAttributes.forca) }}</span>
-        <span class="attr-raw">Valor: {{ effectiveAttributes.forca }}</span>
-        <span v-if="specRuntimeProfile.attributeBonusNotes.forca" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.forca }}</span>
-      </div>
-
-      <div 
-        class="attr-card-roll" 
-        title="Clique para rolar teste de DESTREZA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(effectiveAttributes.destreza), `Teste de DESTREZA`, 'atributo')"
-      >
-        <div class="attr-header-row">
-          <span class="attr-abbr">DES</span>
-          <svg class="attr-dice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-            <polyline points="12 2 12 22" />
-          </svg>
-        </div>
-        <span class="attr-score">{{ calculateModifier(effectiveAttributes.destreza) >= 0 ? `+${calculateModifier(effectiveAttributes.destreza)}` : calculateModifier(effectiveAttributes.destreza) }}</span>
-        <span class="attr-raw">Valor: {{ effectiveAttributes.destreza }}</span>
-        <span v-if="specRuntimeProfile.attributeBonusNotes.destreza" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.destreza }}</span>
-      </div>
-
-      <div 
-        class="attr-card-roll" 
-        title="Clique para rolar teste de CONSTITUIÇÃO (1d20 + modificador)"
-        @click="rollD20(calculateModifier(effectiveAttributes.constituicao), `Teste de CONSTITUIÇÃO`, 'atributo')"
-      >
-        <div class="attr-header-row">
-          <span class="attr-abbr">CON</span>
-          <svg class="attr-dice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-            <polyline points="12 2 12 22" />
-          </svg>
-        </div>
-        <span class="attr-score">{{ calculateModifier(effectiveAttributes.constituicao) >= 0 ? `+${calculateModifier(effectiveAttributes.constituicao)}` : calculateModifier(effectiveAttributes.constituicao) }}</span>
-        <span class="attr-raw">Valor: {{ effectiveAttributes.constituicao }}</span>
-        <span v-if="specRuntimeProfile.attributeBonusNotes.constituicao" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.constituicao }}</span>
-      </div>
-
-      <div 
-        class="attr-card-roll" 
-        title="Clique para rolar teste de INTELIGÊNCIA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(effectiveAttributes.inteligencia), `Teste de INTELIGÊNCIA`, 'atributo')"
-      >
-        <div class="attr-header-row">
-          <span class="attr-abbr">INT</span>
-          <svg class="attr-dice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-            <polyline points="12 2 12 22" />
-          </svg>
-        </div>
-        <span class="attr-score">{{ calculateModifier(effectiveAttributes.inteligencia) >= 0 ? `+${calculateModifier(effectiveAttributes.inteligencia)}` : calculateModifier(effectiveAttributes.inteligencia) }}</span>
-        <span class="attr-raw">Valor: {{ effectiveAttributes.inteligencia }}</span>
-        <span v-if="specRuntimeProfile.attributeBonusNotes.inteligencia" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.inteligencia }}</span>
-      </div>
-
-      <div 
-        class="attr-card-roll" 
-        title="Clique para rolar teste de SABEDORIA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(effectiveAttributes.sabedoria), `Teste de SABEDORIA`, 'atributo')"
-      >
-        <div class="attr-header-row">
-          <span class="attr-abbr">SAB</span>
-          <svg class="attr-dice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-            <polyline points="12 2 12 22" />
-          </svg>
-        </div>
-        <span class="attr-score">{{ calculateModifier(effectiveAttributes.sabedoria) >= 0 ? `+${calculateModifier(effectiveAttributes.sabedoria)}` : calculateModifier(effectiveAttributes.sabedoria) }}</span>
-        <span class="attr-raw">Valor: {{ effectiveAttributes.sabedoria }}</span>
-        <span v-if="specRuntimeProfile.attributeBonusNotes.sabedoria" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.sabedoria }}</span>
-      </div>
-
-      <div 
-        class="attr-card-roll" 
-        title="Clique para rolar teste de PRESENÇA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(effectiveAttributes.presenca), `Teste de PRESENÇA`, 'atributo')"
-      >
-        <div class="attr-header-row">
-          <span class="attr-abbr">PRE</span>
-          <svg class="attr-dice-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-            <polyline points="12 2 12 22" />
-          </svg>
-        </div>
-        <span class="attr-score">{{ calculateModifier(effectiveAttributes.presenca) >= 0 ? `+${calculateModifier(effectiveAttributes.presenca)}` : calculateModifier(effectiveAttributes.presenca) }}</span>
-        <span class="attr-raw">Valor: {{ effectiveAttributes.presenca }}</span>
-        <span v-if="specRuntimeProfile.attributeBonusNotes.presenca" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.presenca }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes[item.attr]) >= 0 ? `+${calculateModifier(effectiveAttributes[item.attr])}` : calculateModifier(effectiveAttributes[item.attr]) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes[item.attr] }}</span>
+        <span v-if="talentRuntimeAuto.attributeReasons[item.attr].length > 0" class="attr-talent-note">{{ talentRuntimeAuto.attributeReasons[item.attr].join(' · ') }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes[item.attr]" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes[item.attr] }}</span>
       </div>
     </div>
 
@@ -2933,95 +3008,41 @@ onUnmounted(() => {
       </div>
 
       <div class="st-interactive-row">
-        <button 
-          type="button" 
-          class="st-roll-pill" 
-          :class="{ trained: isSavingThrowTrained('forca') }"
-          title="Clique para rolar Salvaguarda de FOR"
-          @click="rollSavingThrow('forca', 'FORÇA')"
+        <button
+          v-for="item in PRINT_ATTR_META"
+          :key="`st-${item.attr}`"
+          type="button"
+          class="st-roll-pill"
+          :class="{ trained: isSavingThrowTrained(item.attr), master: isSavingThrowMaster(item.attr) }"
+          :title="`Clique para rolar Salvaguarda de ${item.abbr}`"
+          @click="rollSavingThrow(item.attr, item.label.toUpperCase())"
         >
-          <span class="st-dot">{{ isSavingThrowTrained('forca') ? '●' : '○' }}</span>
-          <span class="st-pill-attr">FOR</span>
-          <span class="st-pill-bonus">{{ getSavingThrowBonus('forca') >= 0 ? `+${getSavingThrowBonus('forca')}` : getSavingThrowBonus('forca') }}</span>
+          <span class="st-dot">{{ isSavingThrowMaster(item.attr) ? '★' : isSavingThrowTrained(item.attr) ? '●' : '○' }}</span>
+          <span class="st-pill-attr">{{ item.abbr }}</span>
+          <span class="st-pill-bonus">{{ getSavingThrowBonus(item.attr) >= 0 ? `+${getSavingThrowBonus(item.attr)}` : getSavingThrowBonus(item.attr) }}</span>
           <svg class="st-dice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
           </svg>
         </button>
+      </div>
 
-        <button 
-          type="button" 
-          class="st-roll-pill" 
-          :class="{ trained: isSavingThrowTrained('destreza') }"
-          title="Clique para rolar Salvaguarda de DES"
-          @click="rollSavingThrow('destreza', 'DESTREZA')"
-        >
-          <span class="st-dot">{{ isSavingThrowTrained('destreza') ? '●' : '○' }}</span>
-          <span class="st-pill-attr">DES</span>
-          <span class="st-pill-bonus">{{ getSavingThrowBonus('destreza') >= 0 ? `+${getSavingThrowBonus('destreza')}` : getSavingThrowBonus('destreza') }}</span>
-          <svg class="st-dice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-          </svg>
-        </button>
-
-        <button 
-          type="button" 
-          class="st-roll-pill" 
-          :class="{ trained: isSavingThrowTrained('constituicao') }"
-          title="Clique para rolar Salvaguarda de CON"
-          @click="rollSavingThrow('constituicao', 'CONSTITUIÇÃO')"
-        >
-          <span class="st-dot">{{ isSavingThrowTrained('constituicao') ? '●' : '○' }}</span>
-          <span class="st-pill-attr">CON</span>
-          <span class="st-pill-bonus">{{ getSavingThrowBonus('constituicao') >= 0 ? `+${getSavingThrowBonus('constituicao')}` : getSavingThrowBonus('constituicao') }}</span>
-          <svg class="st-dice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-          </svg>
-        </button>
-
-        <button 
-          type="button" 
-          class="st-roll-pill" 
-          :class="{ trained: isSavingThrowTrained('inteligencia') }"
-          title="Clique para rolar Salvaguarda de INT"
-          @click="rollSavingThrow('inteligencia', 'INTELIGÊNCIA')"
-        >
-          <span class="st-dot">{{ isSavingThrowTrained('inteligencia') ? '●' : '○' }}</span>
-          <span class="st-pill-attr">INT</span>
-          <span class="st-pill-bonus">{{ getSavingThrowBonus('inteligencia') >= 0 ? `+${getSavingThrowBonus('inteligencia')}` : getSavingThrowBonus('inteligencia') }}</span>
-          <svg class="st-dice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-          </svg>
-        </button>
-
-        <button 
-          type="button" 
-          class="st-roll-pill" 
-          :class="{ trained: isSavingThrowTrained('sabedoria') }"
-          title="Clique para rolar Salvaguarda de SAB"
-          @click="rollSavingThrow('sabedoria', 'SABEDORIA')"
-        >
-          <span class="st-dot">{{ isSavingThrowTrained('sabedoria') ? '●' : '○' }}</span>
-          <span class="st-pill-attr">SAB</span>
-          <span class="st-pill-bonus">{{ getSavingThrowBonus('sabedoria') >= 0 ? `+${getSavingThrowBonus('sabedoria')}` : getSavingThrowBonus('sabedoria') }}</span>
-          <svg class="st-dice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-          </svg>
-        </button>
-
-        <button 
-          type="button" 
-          class="st-roll-pill" 
-          :class="{ trained: isSavingThrowTrained('presenca') }"
-          title="Clique para rolar Salvaguarda de PRE"
-          @click="rollSavingThrow('presenca', 'PRESENÇA')"
-        >
-          <span class="st-dot">{{ isSavingThrowTrained('presenca') ? '●' : '○' }}</span>
-          <span class="st-pill-attr">PRE</span>
-          <span class="st-pill-bonus">{{ getSavingThrowBonus('presenca') >= 0 ? `+${getSavingThrowBonus('presenca')}` : getSavingThrowBonus('presenca') }}</span>
-          <svg class="st-dice-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
-          </svg>
-        </button>
+      <div
+        v-if="
+          talentRuntimeAuto.vitalsBonuses.trainedInIntegrity ||
+          talentRuntimeAuto.trAgainstAptitudesBonus > 0 ||
+          talentRuntimeAuto.trPenaltyResistBonus > 0
+        "
+        class="st-talent-hints"
+      >
+        <span v-if="talentRuntimeAuto.vitalsBonuses.trainedInIntegrity" class="st-talent-chip">
+          🛡️ Alma Inquebrável: Treinado em Integridade · RD Alma {{ talentRuntimeAuto.vitalsBonuses.soulRdBonus }}
+        </span>
+        <span v-if="talentRuntimeAuto.trAgainstAptitudesBonus > 0" class="st-talent-chip">
+          ⚡ Noção e Preparação: +{{ talentRuntimeAuto.trAgainstAptitudesBonus }} TR vs Aptidões Amaldiçoadas
+        </span>
+        <span v-if="talentRuntimeAuto.trPenaltyResistBonus > 0" class="st-talent-chip">
+          👁️ Guarda Infalível: +{{ talentRuntimeAuto.trPenaltyResistBonus }} p/ resistir a redução de Defesa ou TR
+        </span>
       </div>
     </div>
 
@@ -3177,6 +3198,9 @@ onUnmounted(() => {
                 Nível {{ aptitudes[apt.key] }} / 5
                 <span v-if="specRuntimeProfile.aptitudeLevelBonuses[apt.key] > 0" class="sa-spec-bonus">
                   +{{ specRuntimeProfile.aptitudeLevelBonuses[apt.key] }} Espec.
+                </span>
+                <span v-if="talentRuntimeAuto.aptitudeBonuses[apt.key] > 0" class="sa-talent-bonus">
+                  +{{ talentRuntimeAuto.aptitudeBonuses[apt.key] }} Tal.
                 </span>
               </span>
             </div>
@@ -4207,7 +4231,7 @@ onUnmounted(() => {
               <span v-if="getWeaponProfile(wp).kokusenMargin !== null">
                 Kokusen: <strong>{{ getWeaponProfile(wp).kokusenMargin }}–20</strong>
               </span>
-              <span>Alcance: <strong>{{ wp.range || 'Corpo a corpo' }}</strong></span>
+              <span>Alcance: <strong>{{ getWeaponRange(wp) }}</strong></span>
             </div>
           </div>
 
@@ -4673,7 +4697,23 @@ onUnmounted(() => {
       </div>
 
       <div class="section-top-row">
-        <h2 class="sub-tab-title">Técnicas Amaldiçoadas & Feitiços</h2>
+        <div>
+          <h2 class="sub-tab-title">Técnicas Amaldiçoadas & Feitiços</h2>
+          <div
+            v-if="
+              talentRuntimeAuto.extraSpellsCount > 0 ||
+              talentRuntimeAuto.extraSignatureSpellsCount > 0
+            "
+            class="sv-talent-tech-badges"
+          >
+            <span v-if="talentRuntimeAuto.extraSpellsCount > 0" class="sv-combat-chip">
+              ✨ +{{ talentRuntimeAuto.extraSpellsCount }} Feitiços Conhecidos (Talento)
+            </span>
+            <span v-if="talentRuntimeAuto.extraSignatureSpellsCount > 0" class="sv-combat-chip">
+              ⭐ +{{ talentRuntimeAuto.extraSignatureSpellsCount }} Marcas Registradas
+            </span>
+          </div>
+        </div>
       </div>
 
       <div v-if="sheet.build.isRestricted" class="restricted-info-box">
@@ -4748,7 +4788,27 @@ onUnmounted(() => {
       <div class="section-top-row">
         <div>
           <h2 class="sub-tab-title">Talentos do Personagem</h2>
-          <p class="sub-tab-desc">Talentos gerais e de origem adquiridos (Livro Básico v1.1b).</p>
+          <p class="sub-tab-desc">Talentos gerais e de origem adquiridos (Livro Básico v1.1b) com status de automação.</p>
+        </div>
+      </div>
+
+      <div
+        v-if="
+          (sheet.talents && sheet.talents.length > 0) &&
+          (talentRuntimeAuto.passiveChips.length > 0 || talentRuntimeAuto.trackers.length > 0)
+        "
+        class="sv-talent-auto-overview"
+      >
+        <div v-if="talentRuntimeAuto.passiveChips.length > 0" class="sv-tao-chips">
+          <span v-for="chip in talentRuntimeAuto.passiveChips" :key="chip" class="sv-tao-chip">
+            ⚡ {{ chip }}
+          </span>
+        </div>
+        <div v-if="talentRuntimeAuto.trackers.length > 0" class="sv-tao-trackers">
+          <div v-for="trk in talentRuntimeAuto.trackers" :key="trk.talentId" class="sv-tao-tracker">
+            <strong>{{ trk.title }} · {{ trk.value }}</strong>
+            <span>{{ trk.detail }}</span>
+          </div>
         </div>
       </div>
 
@@ -4756,14 +4816,28 @@ onUnmounted(() => {
         <div v-for="tal in sheet.talents" :key="tal.instanceId" class="sheet-talent-card">
           <div class="st-view-header">
             <h4 class="st-view-name">{{ tal.name }}</h4>
-            <span class="st-view-cat" :class="tal.category">
-              {{ tal.category === 'origem' ? 'Origem' : 'Geral' }}
-            </span>
+            <div class="st-view-badges">
+              <span class="st-view-cat" :class="tal.category">
+                {{ tal.category === 'origem' ? 'Origem' : 'Geral' }}
+              </span>
+              <span class="st-auto-badge" :class="getTalentAutomationMeta(tal.talentId).status">
+                {{ getTalentAutomationMeta(tal.talentId).label }}
+              </span>
+            </div>
           </div>
-          <div v-if="tal.selectedOption" class="st-view-choice">
-            Escolha: <strong>{{ tal.selectedOption }}</strong>
+          <div v-if="tal.selectedOption || tal.secondaryOption" class="st-view-choices-row">
+            <div v-if="tal.selectedOption" class="st-view-choice">
+              Escolha: <strong>{{ tal.selectedOption }}</strong>
+            </div>
+            <div v-if="tal.secondaryOption" class="st-view-choice">
+              Foco: <strong>{{ tal.secondaryOption }}</strong>
+            </div>
+          </div>
+          <div v-if="talentRuntimeAuto.getTalentEffectSummary(tal)" class="st-view-active-effect">
+            ⚡ {{ talentRuntimeAuto.getTalentEffectSummary(tal) }}
           </div>
           <p class="st-view-summary">{{ tal.summary }}</p>
+          <p class="st-auto-reason">{{ getTalentAutomationMeta(tal.talentId).detail }}</p>
         </div>
       </div>
 
@@ -4798,10 +4872,16 @@ onUnmounted(() => {
           @click="rollSkill(sk)"
         >
           <div class="sk-left">
-            <span class="sk-name">{{ sk.name }}</span>
+            <span class="sk-name">
+              {{ sk.name }}
+              <span v-if="getSkillEffectiveState(sk).reasons.length > 0" class="sk-auto-pill">AUTO</span>
+            </span>
             <span class="sk-training-tag">
-              {{ sk.training }} · {{ sk.attribute.toUpperCase() }}
+              {{ getSkillEffectiveState(sk).effectiveTraining }} · {{ sk.attribute.toUpperCase() }}
               <template v-if="sk.otherBonus"> · Outros: {{ sk.otherBonus > 0 ? `+${sk.otherBonus}` : sk.otherBonus }}</template>
+            </span>
+            <span v-if="getSkillEffectiveState(sk).reasons.length > 0" class="sk-talent-hint">
+              {{ getSkillEffectiveState(sk).reasons.join(' · ') }}
             </span>
             <div v-if="sk.name === 'Furtividade' && hasAptitude('aura-controlada')" class="sk-apt-row" @click.stop>
               <button
@@ -4863,7 +4943,10 @@ onUnmounted(() => {
         <div class="sv-inv-card">
           <span class="sv-inv-lbl">Ganho por Grau ({{ sheet.progression.grade }})</span>
           <span class="sv-inv-val grade">{{ gradeBudget.resumo }}</span>
-          <span class="sv-inv-sub">Equipamentos gratuitos por missão</span>
+          <span v-if="talentRuntimeAuto.rewardBudgetBonuses.length > 0" class="sv-inv-sub sv-inv-talent-sub">
+            Dedicação Recompensadora: {{ talentRuntimeAuto.rewardBudgetBonuses.map(r => `+${r.qtd}× Custo ${r.custo}`).join(' · ') }}
+          </span>
+          <span v-else class="sv-inv-sub">Equipamentos gratuitos por missão</span>
         </div>
         <div class="sv-inv-card">
           <span class="sv-inv-lbl">Redução de Dano (RD)</span>
@@ -4877,9 +4960,18 @@ onUnmounted(() => {
         Carregando {{ usedSpaces }} de {{ carryLimit }} espaços (-5 Defesa e -4,5m Deslocamento).
       </div>
 
-      <div v-if="equippedEffects.activeDescriptions.length > 0" class="sv-equip-effects">
+      <div
+        v-if="
+          equippedEffects.activeDescriptions.length > 0 ||
+          talentRuntimeAuto.vitalsBonuses.ignoreShieldDexPenalty
+        "
+        class="sv-equip-effects"
+      >
         <span class="sv-ee-lbl">Equipados:</span>
         <span v-for="(desc, idx) in equippedEffects.activeDescriptions" :key="idx" class="sv-ee-chip">{{ desc }}</span>
+        <span v-if="talentRuntimeAuto.vitalsBonuses.ignoreShieldDexPenalty" class="sv-ee-chip sv-ee-chip-talent">
+          🛡️ Téc. Defensivas de Escudo: penalidade de DES por escudo ignorada ({{ talentRuntimeAuto.savingThrowStates.destreza.shieldBonus > 0 ? `+${talentRuntimeAuto.savingThrowStates.destreza.shieldBonus} Reflexos` : 'ativo' }})
+        </span>
       </div>
 
       <!-- Painel Rápido para Adicionar Equipamentos / Personalizados -->
@@ -8001,5 +8093,196 @@ onUnmounted(() => {
   .xp-alert-stats {
     grid-template-columns: 1fr;
   }
+}
+
+/* Automação de Talentos na Ficha */
+.attr-talent-note {
+  font-size: 0.65rem;
+  color: #6ee7b7;
+  font-weight: 700;
+  margin-top: 0.15rem;
+}
+
+.st-roll-pill.master {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.09);
+}
+
+.st-roll-pill.master .st-dot {
+  color: #34d399;
+}
+
+.st-talent-hints {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-top: 0.6rem;
+}
+
+.st-talent-chip {
+  font-size: 0.74rem;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  border-radius: 5px;
+  padding: 0.22rem 0.55rem;
+}
+
+.sa-talent-bonus {
+  color: #6ee7b7;
+  font-weight: 800;
+  margin-left: 0.25rem;
+}
+
+.rd-chip-talent {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.sv-talent-tech-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.4rem;
+}
+
+.sv-talent-auto-overview {
+  background: rgba(16, 185, 129, 0.06);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  border-radius: 8px;
+  padding: 0.9rem 1rem;
+  margin-bottom: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.sv-tao-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.sv-tao-chip {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 999px;
+  padding: 0.2rem 0.6rem;
+}
+
+.sv-tao-trackers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 0.55rem;
+}
+
+.sv-tao-tracker {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.55rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.78rem;
+}
+
+.sv-tao-tracker strong {
+  color: #fde68a;
+  font-size: 0.8rem;
+}
+
+.sv-tao-tracker span {
+  color: var(--color-text-muted);
+}
+
+.st-view-badges {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.st-auto-badge {
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0.15rem 0.48rem;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.st-auto-badge.auto {
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.st-auto-badge.partial {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.st-auto-badge.manual {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+}
+
+.st-view-choices-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.st-view-active-effect {
+  font-size: 0.76rem;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  border-radius: 5px;
+  padding: 0.25rem 0.55rem;
+}
+
+.st-auto-reason {
+  font-size: 0.74rem;
+  color: var(--color-text-subtle);
+  line-height: 1.4;
+  border-top: 1px dashed rgba(148, 163, 184, 0.18);
+  padding-top: 0.4rem;
+  margin-top: auto;
+}
+
+.sk-auto-pill {
+  font-size: 0.62rem;
+  font-weight: 800;
+  color: #34d399;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 4px;
+  padding: 0.05rem 0.32rem;
+  margin-left: 0.35rem;
+  vertical-align: middle;
+}
+
+.sk-talent-hint {
+  font-size: 0.7rem;
+  color: #6ee7b7;
+  margin-top: 0.12rem;
+}
+
+.sv-inv-talent-sub {
+  color: #6ee7b7;
+  font-weight: 600;
+}
+
+.sv-ee-chip-talent {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.35);
 }
 </style>

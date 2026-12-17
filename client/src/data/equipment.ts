@@ -722,7 +722,10 @@ export function getOverloadState(usedSpaces: number, carryLimit: number): {
   return { status: 'normal', defensePenalty: 0, movementPenalty: 0 };
 }
 
-export function calculateEquippedEffects(inventory: InventoryItem[] = []): {
+export function calculateEquippedEffects(
+  inventory: InventoryItem[] = [],
+  options?: { ignoreShieldDexPenalty?: boolean }
+): {
   defenseBonus: number;
   rdBonus: number;
   dexPenalty: number;
@@ -748,7 +751,7 @@ export function calculateEquippedEffects(inventory: InventoryItem[] = []): {
       rdBonus += item.rdBonus;
       activeDescriptions.push(`${item.name}: RD ${item.rdBonus}`);
     }
-    if (item.dexPenalty) {
+    if (item.dexPenalty && !(options?.ignoreShieldDexPenalty && item.category === 'escudo')) {
       dexPenalty += item.dexPenalty;
     }
     if (item.maxHpBonus) {

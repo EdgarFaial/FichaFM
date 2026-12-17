@@ -51,7 +51,11 @@ export function useCharacterSheets() {
     error.value = null;
     try {
       // Backend gera id/userId/createdAt — enviamos só o conteúdo
-      const { id: _id, userId: _u, createdAt: _c, updatedAt: _t, ...payload } = sheet as any;
+      const payload: Record<string, unknown> = { ...sheet };
+      delete payload.id;
+      delete payload.userId;
+      delete payload.createdAt;
+      delete payload.updatedAt;
       const created = await api.post<CharacterSheet>('/fichas', payload);
       characters.value = [...characters.value, created];
       return created;
