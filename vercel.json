@@ -23,7 +23,7 @@
       "destination": "/api/index.js"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/|auth/).*)",
       "destination": "/index.html"
     }
   ]
