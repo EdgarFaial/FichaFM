@@ -17,7 +17,10 @@ export interface Technique {
   actionType: 'Padrao' | 'Bonus' | 'Reacao' | 'Ritual' | 'Passiva';
   peCost: number;
   range: string;
+  spellLevel?: number; // 1-5 ou 6 (Técnica Máxima)
+  targetScope?: 'alvo_unico' | 'area';
   damageDice?: string;
+  damageType?: string;
   description: string;
 }
 
@@ -130,6 +133,38 @@ export interface SelectedAptitude {
   notes?: string;
 }
 
+export interface BarrierWallInstance {
+  id: string;
+  hp: number;
+  maxHp: number;
+}
+
+export interface AptitudeRuntimeState {
+  auraElementalActive?: boolean;
+  auraEmbacadaActive?: boolean;
+  auraExcessivaActive?: boolean;
+  auraImpenetravelActive?: boolean;
+  casuloDeEnergiaActive?: boolean;
+  auraLaceranteActive?: boolean;
+  revestimentoDeDominioActive?: boolean;
+  dominioSimplesActive?: boolean;
+  dominioSimplesDurability?: number;
+  cestaOcaActive?: boolean;
+  cestaOcaDurability?: number;
+  concentrarAuraCount?: number;
+  canalizarPeSpent?: number;
+  canalizarEnergiaReversaPerSpent?: number;
+  absorcaoElementalElement?: string;
+  golpeComAuraArmed?: boolean;
+  auraControladaFullNext?: boolean;
+  estimuloMuscularSkillPe?: number;
+  conscienciaAbsolutaStacks?: number;
+  posKokusenCenaActive?: boolean;
+  auraAnuladoraUsed?: number;
+  auraDeContencaoUsed?: number;
+  barreiraWalls?: BarrierWallInstance[];
+}
+
 export type SpecializationId =
   | 'lutador'
   | 'especialista_combate'
@@ -162,6 +197,77 @@ export interface SpecializationChoices {
   controllerImprovements?: string[];
   advancedSupports?: string[];
   heavenlyGifts?: string[];
+  // Opções específicas de habilidades automatizadas
+  dedicatedWeapons?: string[];
+  musculosDesenvolvidosActive?: boolean;
+  corpoTreinadoUseDes?: boolean;
+  corpoSupremoExtraRdType?: string;
+  armasEscolhidasGroup?: string;
+  guardaEstudadaSave?: AttributeName;
+  energiaFocalizadaSave?: AttributeName;
+  combatTechAttr?: AttributeName;
+  combatTechWeaponNames?: string[];
+  dominanciaTechIds?: string[];
+  manipulacaoTechIds?: string[];
+  fisicoControladoAttr?: 'presenca' | 'sabedoria';
+  expandirRepertorioSkill?: string;
+  taticasDefensivasElement?: string;
+  pinaculoFisicoAttrs?: AttributeName[];
+}
+
+export interface SpecRuntimeState {
+  // Lutador
+  empolgacaoLevel?: number;
+  ajusteActive?: boolean;
+  trabalhoDePesActive?: boolean;
+  trabalhoDePesBonus?: number;
+  impactoMistoActive?: boolean;
+  ataqueInconsequenteActive?: boolean;
+  brutalidadeActive?: boolean;
+  brutalidadeExtraTiers?: number;
+  brutalidadeSanguinariaStacks?: number;
+  armasAbsolutasMode?: 'off' | 'defesa' | 'ataque';
+  puxarUmArUsed?: number;
+
+  // Especialista em Combate
+  activePostures?: string[];
+  devastacaoStacks?: number;
+  preparoPoints?: number;
+  espiritoDeLutaActive?: boolean;
+  espiritoIncansavelActive?: boolean;
+  precisaoDefinitivaStacks?: number;
+  precisaoDefinitivaMode?: 'acerto' | 'dano';
+  arremessosPotentesActive?: boolean;
+  ataqueConcentradoActive?: boolean;
+  revigorarUsed?: number;
+
+  // Especialista em Técnica
+  conjuracaoDefensivaSpellLevel?: number;
+  economiaDeEnergiaReserve?: number;
+  sobrecarregarPe?: number;
+  ciclagemMalditaActive?: boolean;
+  combateAmaldicoadoActive?: boolean;
+  ateUltimaGotaUsed?: number;
+
+  // Suporte
+  versatilidadeSuporteActive?: boolean;
+  versatilidadeSuporteUsed?: number;
+  suporteEmCombateUsed?: number;
+  medicinaInfalivelUsed?: number;
+  medicinaInfalivelMaximizeNext?: boolean;
+  necessidadeDeContinuarUsed?: number;
+
+  // Restringido
+  surtoAdrenalinaActive?: boolean;
+  adrenalinaAbsolutaActive?: boolean;
+  adrenalinaIntensificadoraActive?: boolean;
+  adrenalinaAtletismoBonus?: number;
+  adrenalinaAcrobaciaBonus?: number;
+  cacadorDeFeiticeirosTiers?: number;
+  focoNoInimigoActive?: boolean;
+  ataqueFurtivoActive?: boolean;
+  corpoDeAcoActive?: boolean;
+  aindaDePeUsed?: number;
 }
 
 export interface SelectedTalent {
@@ -233,8 +339,10 @@ export interface CharacterSheet {
   bindingVows: BindingVow[];
   aptitudes?: AptitudeLevels;
   selectedAptitudes?: SelectedAptitude[];
+  aptitudeRuntime?: AptitudeRuntimeState;
   specializationAbilities?: SelectedSpecializationAbility[];
   specializationChoices?: SpecializationChoices;
+  specRuntime?: SpecRuntimeState;
   talents?: SelectedTalent[];
   savingThrows?: SavingThrowsMap;
   weapons?: Weapon[];

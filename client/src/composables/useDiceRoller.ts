@@ -254,48 +254,98 @@ export function useDiceRoller() {
     bonus: number,
     critStr: string = '20',
     label: string,
-    options?: { advantageMode?: AdvantageMode }
+    options?: { advantageMode?: AdvantageMode; extraAttackDice?: string[] }
   ) => {
-    let critMargin = 20;
-    if (critStr.includes('19')) critMargin = 19;
-    if (critStr.includes('18')) critMargin = 18;
-    if (critStr.includes('17')) critMargin = 17;
+    const critMatch = critStr.match(/^(\d+)/);
+    const critMargin = critMatch
+      ? Math.max(2, Math.min(20, parseInt(critMatch[1], 10)))
+      : 20;
 
-    return rollD20(bonus, `Ataque: ${label}`, 'ataque', {
+    const entry = rollD20(bonus, `Ataque: ${label}`, 'ataque', {
       advantageMode: options?.advantageMode || 'normal',
       critMargin
     });
+
+    if (options?.extraAttackDice && options.extraAttackDice.length > 0) {
+      let extraSum = 0;
+      const extraParts: string[] = [];
+      for (const expr of options.extraAttackDice) {
+        const m = expr.trim().toLowerCase().match(/^(\d*)d(\d+)$/);
+        if (!m) continue;
+        const count = m[1] ? Math.max(1, parseInt(m[1], 10)) : 1;
+        const sides = Math.max(2, parseInt(m[2], 10));
+        const sub: number[] = [];
+        for (let i = 0; i < count; i++) {
+          const val = Math.floor(Math.random() * sides) + 1;
+          sub.push(val);
+          extraSum += val;
+          entry.rolls.push({ die: sides, value: val });
+        }
+        extraParts.push(`[${sub.join(', ')}]`);
+      }
+      if (extraParts.length > 0) {
+        entry.total += extraSum;
+        entry.breakdown = `${entry.breakdown.replace(/\s*=\s*-?\d+$/, '')} + ${extraParts.join(' + ')} = ${entry.total}`;
+        latestRoll.value = { ...entry };
+        persistHistory();
+      }
+    }
+
+    return entry;
   };
 
   /**
-   * Roll weapon/technique damage with optional crit multiplier
+   * Roll weapon/technique damage with optional crit multiplier or Kokusen (1.5x)
    */
   const rollDamage = (
     diceStr: string,
     bonus: number,
     damageType: string = 'Impacto',
     label: string,
-    isCrit: boolean = false
+    isCrit: boolean = false,
+    options?: { isKokusen?: boolean; extraCritDiceCount?: number }
   ) => {
     let targetDice = diceStr.trim();
     if (isCrit) {
-      const match = targetDice.match(/^(\d*)d(\d+)/i);
-      if (match) {
-        const count = match[1] ? parseInt(match[1], 10) : 1;
-        const sides = match[2];
-        targetDice = `${count * 2}d${sides}`;
+      targetDice = targetDice.replace(/(\d*)d(\d+)/gi, (_, c, s) => {
+        const count = c ? parseInt(c, 10) : 1;
+        return `${count * 2}d${s}`;
+      });
+      if (options?.extraCritDiceCount && options.extraCritDiceCount > 0) {
+        let added = false;
+        targetDice = targetDice.replace(/(\d*)d(\d+)/i, (full, c, s) => {
+          if (added) return full;
+          added = true;
+          const count = c ? parseInt(c, 10) : 1;
+          return `${count + options.extraCritDiceCount!}d${s}`;
+        });
       }
     }
 
-    const fullFormula = bonus !== 0 
-      ? `${targetDice}${bonus > 0 ? '+' : ''}${bonus}` 
+    const fullFormula = bonus !== 0
+      ? `${targetDice}${bonus > 0 ? '+' : ''}${bonus}`
       : targetDice;
+
+    const titlePrefix = options?.isKokusen
+      ? '⚡ KOKUSEN (1,5×)'
+      : isCrit
+        ? 'DANO CRÍTICO'
+        : 'Dano';
 
     const entry = rollFormula(
       fullFormula,
-      isCrit ? `DANO CRÍTICO: ${label} (${damageType})` : `Dano: ${label} (${damageType})`,
+      `${titlePrefix}: ${label} (${damageType})`,
       'dano'
     );
+    if (options?.isKokusen) {
+      const baseTotal = entry.total;
+      const extraHalf = Math.floor(baseTotal / 2);
+      entry.total = baseTotal + extraHalf;
+      entry.breakdown = `${entry.breakdown} → Kokusen 1,5× (+${extraHalf}) = ${entry.total}`;
+      entry.isCrit = true;
+      latestRoll.value = { ...entry };
+      persistHistory();
+    }
     entry.damageType = damageType;
     return entry;
   };

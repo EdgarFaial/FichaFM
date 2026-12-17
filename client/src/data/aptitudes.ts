@@ -2,11 +2,14 @@ import type {
   AptitudeAbilityCategory,
   AptitudeCategoryKey,
   AptitudeLevels,
+  AptitudeRuntimeState,
   AttributeName,
   SavingThrowsMap,
   SelectedAptitude,
   SelectedTalent,
-  Skill
+  Skill,
+  Technique,
+  Weapon
 } from '../types/character';
 import { calculateModifier } from '../utils/characterCalculations';
 
@@ -169,24 +172,67 @@ export const APTITUDE_ACTION_LABELS: Record<string, string> = {
   livre_ou_reacao: 'Livre ou Reação'
 };
 
+export const ELEMENTAL_DAMAGE_TYPES: string[] = [
+  'Queimante (Fogo)',
+  'Congelante (Gelo)',
+  'Choque (Relâmpago)',
+  'Ácido',
+  'Necrótico',
+  'Sônico'
+];
+
+export const TECHNIQUE_DAMAGE_TYPES: string[] = [
+  'Energético',
+  'Amaldiçoado',
+  ...ELEMENTAL_DAMAGE_TYPES,
+  'Corte',
+  'Impacto',
+  'Perfuração',
+  'Na Alma'
+];
+
 export const APTITUDE_CHOICE_OPTIONS: Record<string, string[]> = {
-  'afinidade-ampliada': [
-    'Queimante (Fogo)',
-    'Congelante (Gelo)',
-    'Choque (Relâmpago)',
-    'Ácido',
-    'Necrótico',
-    'Sônico'
-  ],
-  'aura-elemental': [
-    'Queimante (Fogo)',
-    'Congelante (Gelo)',
-    'Choque (Relâmpago)',
-    'Ácido',
-    'Necrótico',
-    'Sônico'
-  ]
+  'afinidade-ampliada': [...ELEMENTAL_DAMAGE_TYPES],
+  'aura-elemental': [...ELEMENTAL_DAMAGE_TYPES]
 };
+
+export function normalizeElementType(raw?: string): string | null {
+  if (!raw) return null;
+  const s = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  if (!s) return null;
+  if (s.includes('queimante') || s.includes('fogo') || s.includes('igneo') || s.includes('chama')) return 'queimante';
+  if (s.includes('congelante') || s.includes('gelo') || s.includes('frio')) return 'congelante';
+  if (s.includes('choque') || s.includes('relampago') || s.includes('eletrico') || s.includes('raio')) return 'choque';
+  if (s.includes('acido')) return 'acido';
+  if (s.includes('necrotico') || s.includes('necro')) return 'necrotico';
+  if (s.includes('sonico') || s.includes('som') || s.includes('trovejante')) return 'sonico';
+  return null;
+}
+
+export function elementsMatch(a?: string, b?: string): boolean {
+  const na = normalizeElementType(a);
+  const nb = normalizeElementType(b);
+  return !!na && !!nb && na === nb;
+}
+
+export const PASSIVE_AURA_APTITUDE_IDS = new Set<string>([
+  'afinidade-ampliada',
+  'aura-chamativa',
+  'aura-controlada',
+  'aura-de-contencao',
+  'aura-do-bastiao',
+  'aura-elemental',
+  'aura-elemental-reforcada',
+  'aura-inofensiva',
+  'aura-macabra',
+  'aura-macica',
+  'aura-movedica',
+  'aura-reforcada'
+]);
 
 export const OFFICIAL_APTITUDE_ABILITIES: AptitudeDefinition[] = [
   // AURA (27)
@@ -1118,17 +1164,13 @@ export function getAptitudeLiveMetrics(
     case 'cesta-oca-de-vime':
       return `3 PE · Durabilidade: ${BAR + 1}`;
     case 'energia-reversa':
-    case 'cura-amplificada':
-    case 'cura-em-grupo': {
+    case 'cura-amplificada': {
       const isAmp = has('cura-amplificada');
-      const isGrp = has('cura-em-grupo');
-      const baseMaxPer = isAmp ? 1 + ER : 1 + Math.floor(ER / 2);
-      const maxPer = baseMaxPer + (isGrp ? 2 : 0);
+      const maxPer = isAmp ? 1 + ER : 1 + Math.floor(ER / 2);
       const diceBase = 2 + (lvl >= 10 ? 1 : 0) + (lvl >= 15 ? 1 : 0) + (lvl >= 20 ? 1 : 0);
       const die = isAmp ? 'd8' : 'd6';
       const modTotal = isAmp ? erMod * 2 : erMod;
-      const grpRange = isGrp ? ` · Alcance ${(4.5 + 1.5 * ER).toString().replace('.', ',')}m` : '';
-      return `Máx ${maxPer} PER (${maxPer * 2} PE) · ${diceBase}${die}/PER + ${modTotal}${grpRange}`;
+      return `Máx ${maxPer} PER (${maxPer * 2} PE) · ${diceBase}${die}/PER + ${modTotal}`;
     }
     case 'canalizar-energia-reversa':
       return `Máx ${BT} PER (${BT * 2} PE) · 2d6/PER contra maldições`;
@@ -1219,18 +1261,6 @@ export function getAptitudeExecutableAction(
         rollCategory: 'personalizado',
         effectText: 'Aura Embaçada (falha em 1 ou 2 no 1d10)'
       };
-    case 'aura-do-comandante':
-      return {
-        buttonLabel: 'Manter Aura (-2 PE)',
-        peCost: 2,
-        effectText: `Aura do Comandante (+${1 + Math.floor(AU / 2)} dano/perícias em 4,5m)`
-      };
-    case 'aura-do-comandante-evoluida':
-      return {
-        buttonLabel: 'Manter Evoluída (-4 PE)',
-        peCost: 4,
-        effectText: `Aura do Comandante Evoluída (+${AU} dano/perícias e +2 ataque/TR)`
-      };
     case 'casulo-de-energia':
       return {
         buttonLabel: 'Formar Casulo (-6 PE)',
@@ -1248,12 +1278,6 @@ export function getAptitudeExecutableAction(
         buttonLabel: 'Ativar Impenetrável (-3 PE)',
         peCost: 3,
         effectText: 'Aura Impenetrável (Resistência a Corte/Perfuração/Impacto por 1 rodada)'
-      };
-    case 'expandir-aura':
-      return {
-        buttonLabel: 'Expandir Aura (-2 PE)',
-        peCost: 2,
-        effectText: 'Dobra o alcance das auras passivas por 1 rodada'
       };
     case 'canalizar-em-golpe':
     case 'canalizacao-avancada':
@@ -1298,8 +1322,7 @@ export function getAptitudeExecutableAction(
       };
     }
     case 'energia-reversa':
-    case 'cura-amplificada':
-    case 'cura-em-grupo': {
+    case 'cura-amplificada': {
       const isAmp = has('cura-amplificada');
       const diceBase = 2 + (lvl >= 10 ? 1 : 0) + (lvl >= 15 ? 1 : 0) + (lvl >= 20 ? 1 : 0);
       const die = isAmp ? 'd8' : 'd6';
@@ -1346,25 +1369,356 @@ export function getAptitudeExecutableAction(
         peCost: 5,
         effectText: `Revestimento de Domínio (-${lvl} dano de técnica; anula Nv. ≤ ${Math.ceil(DOM / 2)})`
       };
-    case 'expansao-de-dominio-incompleta':
-      return {
-        buttonLabel: 'Expandir Domínio (-15 PE)',
-        peCost: 15,
-        effectText: `Expansão de Domínio Incompleta (${1 + DOM} rodadas)`
-      };
-    case 'expansao-de-dominio-completa':
-      return {
-        buttonLabel: 'Expandir Domínio Completo (-20 PE)',
-        peCost: 20,
-        effectText: `Expansão de Domínio Completa (Esfera 9m · ${3 + DOM} rodadas)`
-      };
-    case 'tecnica-maxima':
-      return {
-        buttonLabel: 'Executar Técnica Máxima (-25 PE)',
-        peCost: 25,
-        effectText: 'Técnica Máxima ativada'
-      };
     default:
       return null;
   }
 }
+
+export interface CombatBonusChip {
+  aptitudeId: string;
+  label: string;
+}
+
+export interface ResolvedWeaponAttack {
+  attackBonusDelta: number;
+  extraDice: string[];
+  flatDamageDelta: number;
+  effectiveDamageType: string;
+  damageTypeNote: string;
+  kokusenMargin: number | null;
+  imbuedCdBonus: number;
+  activeChips: CombatBonusChip[];
+  consumesCanalizar: boolean;
+  consumesCanalizarEr: boolean;
+  consumesAbsorcao: boolean;
+  consumesGolpeComAura: boolean;
+}
+
+export interface ResolvedTechniqueAttack {
+  attackBonusDelta: number;
+  flatDamageDelta: number;
+  effectiveDamageType: string;
+  activeChips: CombatBonusChip[];
+}
+
+export interface ResolvedDefenseSummary {
+  physicalRd: number;
+  elementalRd: number;
+  elementalRdType: string | null;
+  generalRdBonus: number;
+  techniqueRd: number;
+  techniqueNullifyMaxLevel: number;
+  notes: string[];
+}
+
+export function resolveDefensiveAptitudes(
+  ctx: AptitudeLiveContext,
+  runtime: AptitudeRuntimeState = {},
+  isRestricted: boolean = false
+): ResolvedDefenseSummary {
+  if (isRestricted) {
+    return {
+      physicalRd: 0,
+      elementalRd: 0,
+      elementalRdType: null,
+      generalRdBonus: 0,
+      techniqueRd: 0,
+      techniqueNullifyMaxLevel: 0,
+      notes: []
+    };
+  }
+
+  const AU = Number(ctx.aptitudes.aura) || 0;
+  const DOM = Number(ctx.aptitudes.dominio) || 0;
+  const lvl = Math.max(1, Number(ctx.level) || 1);
+  const selected = ctx.selectedAptitudes;
+  const has = (id: string) => selected.some((a) => a.aptitudeId === id);
+  const notes: string[] = [];
+
+  const auraReforcadaRd = has('aura-reforcada') ? 2 * AU : 0;
+  if (auraReforcadaRd > 0) {
+    notes.push(`Aura Reforçada: RD Física ${auraReforcadaRd}`);
+  }
+
+  const auraElemOpt = selected.find((a) => a.aptitudeId === 'aura-elemental')?.selectedOption || null;
+  const elementalRd = has('aura-elemental-reforcada') ? auraReforcadaRd + AU : 0;
+  if (elementalRd > 0 && auraElemOpt) {
+    notes.push(`Aura Elemental Reforçada: RD ${elementalRd} (${auraElemOpt})`);
+  }
+
+  const generalRdBonus = has('aura-excessiva') && runtime.auraExcessivaActive ? auraReforcadaRd : 0;
+  if (generalRdBonus > 0) {
+    notes.push(`Aura Excessiva: RD Geral ${generalRdBonus} (exceto alma)`);
+  }
+
+  let techniqueRd = 0;
+  let techniqueNullifyMaxLevel = 0;
+  if (has('casulo-de-energia') && runtime.casuloDeEnergiaActive) {
+    techniqueRd += 2 * AU;
+    notes.push(`Casulo de Energia: Imune físico mundano · +${2 * AU} RD vs Técnicas`);
+  }
+  if (has('revestimento-de-dominio') && runtime.revestimentoDeDominioActive) {
+    techniqueRd += lvl;
+    techniqueNullifyMaxLevel = Math.ceil(DOM / 2);
+    notes.push(`Revestimento de Domínio: -${lvl} dano de técnicas · Anula Nv. ≤ ${techniqueNullifyMaxLevel}`);
+  }
+  if (has('aura-impenetravel') && runtime.auraImpenetravelActive) {
+    notes.push('Aura Impenetrável: Resistência a Corte/Perfuração/Impacto');
+  }
+  if (has('aura-embacada') && runtime.auraEmbacadaActive) {
+    notes.push('Aura Embaçada: 20% falha em ataques (1–2 em 1d10)');
+  }
+
+  return {
+    physicalRd: auraReforcadaRd,
+    elementalRd,
+    elementalRdType: auraElemOpt,
+    generalRdBonus,
+    techniqueRd,
+    techniqueNullifyMaxLevel,
+    notes
+  };
+}
+
+export function resolveWeaponCombatProfile(
+  weapon: Pick<Weapon, 'category' | 'damageType' | 'range'>,
+  ctx: AptitudeLiveContext,
+  runtime: AptitudeRuntimeState = {},
+  isRestricted: boolean = false
+): ResolvedWeaponAttack {
+  const baseType = weapon.damageType || 'Impacto';
+  if (isRestricted) {
+    return {
+      attackBonusDelta: 0,
+      extraDice: [],
+      flatDamageDelta: 0,
+      effectiveDamageType: baseType,
+      damageTypeNote: baseType,
+      kokusenMargin: null,
+      imbuedCdBonus: 0,
+      activeChips: [],
+      consumesCanalizar: false,
+      consumesCanalizarEr: false,
+      consumesAbsorcao: false,
+      consumesGolpeComAura: false
+    };
+  }
+
+  const AU = Number(ctx.aptitudes.aura) || 0;
+  const CL = Number(ctx.aptitudes.controleLeitura) || 0;
+  const BAR = Number(ctx.aptitudes.barreira) || 0;
+  const DOM = Number(ctx.aptitudes.dominio) || 0;
+  const ER = Number(ctx.aptitudes.energiaReversa) || 0;
+  const selected = ctx.selectedAptitudes;
+  const has = (id: string) => selected.some((a) => a.aptitudeId === id);
+  const findOpt = (id: string) => selected.find((a) => a.aptitudeId === id)?.selectedOption;
+
+  let attackBonusDelta = 0;
+  let flatDamageDelta = 0;
+  const extraDice: string[] = [];
+  const activeChips: CombatBonusChip[] = [];
+  const extraDamageTypes: string[] = [];
+
+  // 1. Aura Elemental (converts non-cursed weapon attacks + adds 1d4..1d10)
+  let effectiveDamageType = baseType;
+  const isNonCursedWeapon = weapon.category !== 'Amaldiçoada';
+  const auraElementalOpt = findOpt('aura-elemental') || ELEMENTAL_DAMAGE_TYPES[0];
+  if (has('aura-elemental') && isNonCursedWeapon && runtime.auraElementalActive !== false) {
+    effectiveDamageType = auraElementalOpt;
+    const die = AU >= 5 ? '1d10' : AU >= 3 ? '1d8' : AU >= 2 ? '1d6' : '1d4';
+    extraDice.push(die);
+    activeChips.push({
+      aptitudeId: 'aura-elemental',
+      label: `Aura Elemental (+${die} ${auraElementalOpt})`
+    });
+  }
+
+  // 2. Absorção Elemental (armed elemental dice on next attack)
+  let consumesAbsorcao = false;
+  const absorbedEl = runtime.absorcaoElementalElement;
+  if (has('absorcao-elemental') && absorbedEl) {
+    const die = AU >= 5 ? 'd10' : AU >= 3 ? 'd8' : 'd6';
+    const diceStr = `${Math.max(1, AU)}${die}`;
+    extraDice.push(diceStr);
+    extraDamageTypes.push(absorbedEl);
+    consumesAbsorcao = true;
+    activeChips.push({
+      aptitudeId: 'absorcao-elemental',
+      label: `Absorção Elemental (+${diceStr} ${absorbedEl})`
+    });
+  }
+
+  // 3. Afinidade Ampliada (+1 + AU whenever dealing chosen elemental damage)
+  const affinityOpt = findOpt('afinidade-ampliada');
+  if (
+    has('afinidade-ampliada') &&
+    affinityOpt &&
+    (elementsMatch(effectiveDamageType, affinityOpt) ||
+      (absorbedEl ? elementsMatch(absorbedEl, affinityOpt) : false))
+  ) {
+    const bonus = 1 + AU;
+    flatDamageDelta += bonus;
+    activeChips.push({
+      aptitudeId: 'afinidade-ampliada',
+      label: `Afinidade Ampliada (+${bonus})`
+    });
+  }
+
+  // 4. Concentrar Aura (disabled passive aura aptitudes -> +1d8 each)
+  const concCount = Math.max(0, Math.min(1 + AU, Number(runtime.concentrarAuraCount) || 0));
+  if (has('concentrar-aura') && concCount > 0) {
+    const diceStr = `${concCount}d8`;
+    extraDice.push(diceStr);
+    extraDamageTypes.push('Energético');
+    activeChips.push({
+      aptitudeId: 'concentrar-aura',
+      label: `Concentrar Aura (+${diceStr} Energético)`
+    });
+  }
+
+  // 5. Canalizar em Golpe / Avançada / Máxima (mutually exclusive with Canalizar ER)
+  let consumesCanalizar = false;
+  const maxCanPe = CL + (has('canalizacao-maxima') ? 1 : 0);
+  const canPe = Math.max(0, Math.min(maxCanPe, Number(runtime.canalizarPeSpent) || 0));
+  if (has('canalizar-em-golpe') && canPe > 0) {
+    const die = has('canalizacao-maxima') ? 'd10' : has('canalizacao-avancada') ? 'd8' : 'd6';
+    const diceStr = `${canPe}${die}`;
+    extraDice.push(diceStr);
+    const maxAuBonus = has('canalizacao-maxima') ? AU : 0;
+    if (maxAuBonus > 0) flatDamageDelta += maxAuBonus;
+    consumesCanalizar = true;
+    activeChips.push({
+      aptitudeId: 'canalizar-em-golpe',
+      label: `Canalizar em Golpe (+${diceStr}${maxAuBonus > 0 ? `+${maxAuBonus}` : ''})`
+    });
+  }
+
+  // 6. Canalizar Energia Reversa (armed PER vs Maldição)
+  let consumesCanalizarEr = false;
+  const bt = Number(ctx.trainingBonus) || 2;
+  const erPer = !consumesCanalizar
+    ? Math.max(0, Math.min(bt, Number(runtime.canalizarEnergiaReversaPerSpent) || 0))
+    : 0;
+  if (has('canalizar-energia-reversa') && erPer > 0) {
+    const diceStr = `${erPer * 2}d6`;
+    extraDice.push(diceStr);
+    extraDamageTypes.push('Energia Reversa');
+    consumesCanalizarEr = true;
+    activeChips.push({
+      aptitudeId: 'canalizar-energia-reversa',
+      label: `Canalizar ER (+${diceStr} Energia Reversa)`
+    });
+  }
+
+  // 7. Abençoado pelas Faíscas Negras (Pós-Kokusen scene buff)
+  if (has('abencoado-pelas-faiscas-negras') && runtime.posKokusenCenaActive) {
+    const atkBonus = Math.floor(CL / 2);
+    const totalApt = AU + CL + BAR + DOM + ER;
+    attackBonusDelta += atkBonus;
+    flatDamageDelta += totalApt;
+    activeChips.push({
+      aptitudeId: 'abencoado-pelas-faiscas-negras',
+      label: `Pós-Kokusen (+${atkBonus} atk / +${totalApt} dano)`
+    });
+  }
+
+  // 8. Golpe com Aura (+AU CD on next hit)
+  const imbuedCdBonus = has('golpe-com-aura') && runtime.golpeComAuraArmed ? AU : 0;
+  const consumesGolpeComAura = imbuedCdBonus > 0;
+  if (consumesGolpeComAura) {
+    activeChips.push({
+      aptitudeId: 'golpe-com-aura',
+      label: `Golpe com Aura (+${imbuedCdBonus} CD)`
+    });
+  }
+
+  // 9. Kokusen Margin (melee weapons/unarmed only)
+  const rangeStr = (weapon.range || '').toLowerCase();
+  const isMelee =
+    weapon.category !== 'Fogo' &&
+    !rangeStr.includes('distância') &&
+    !rangeStr.includes('distancia');
+  let kokusenMargin: number | null = null;
+  if (isMelee && (has('raio-negro') || has('abencoado-pelas-faiscas-negras'))) {
+    const baseMargin = has('abencoado-pelas-faiscas-negras') ? 19 : 20;
+    const maxStacks = Math.floor(CL / 2) + (has('abencoado-pelas-faiscas-negras') ? 1 : 0);
+    const stacks = Math.max(0, Math.min(maxStacks, Number(runtime.conscienciaAbsolutaStacks) || 0));
+    kokusenMargin = Math.max(2, baseMargin - stacks);
+  }
+
+  const uniqueTypes = Array.from(new Set([effectiveDamageType, ...extraDamageTypes].filter(Boolean)));
+  const damageTypeNote = uniqueTypes.join(' + ');
+
+  return {
+    attackBonusDelta,
+    extraDice,
+    flatDamageDelta,
+    effectiveDamageType,
+    damageTypeNote,
+    kokusenMargin,
+    imbuedCdBonus,
+    activeChips,
+    consumesCanalizar,
+    consumesCanalizarEr,
+    consumesAbsorcao,
+    consumesGolpeComAura
+  };
+}
+
+export function resolveTechniqueCombatProfile(
+  tech: Pick<Technique, 'damageDice' | 'damageType'>,
+  ctx: AptitudeLiveContext,
+  runtime: AptitudeRuntimeState = {},
+  isRestricted: boolean = false
+): ResolvedTechniqueAttack {
+  const effectiveDamageType = tech.damageType || 'Energético';
+  if (isRestricted) {
+    return {
+      attackBonusDelta: 0,
+      flatDamageDelta: 0,
+      effectiveDamageType,
+      activeChips: []
+    };
+  }
+
+  const AU = Number(ctx.aptitudes.aura) || 0;
+  const CL = Number(ctx.aptitudes.controleLeitura) || 0;
+  const BAR = Number(ctx.aptitudes.barreira) || 0;
+  const DOM = Number(ctx.aptitudes.dominio) || 0;
+  const ER = Number(ctx.aptitudes.energiaReversa) || 0;
+  const selected = ctx.selectedAptitudes;
+  const has = (id: string) => selected.some((a) => a.aptitudeId === id);
+
+  let attackBonusDelta = 0;
+  let flatDamageDelta = 0;
+  const activeChips: CombatBonusChip[] = [];
+
+  const affinityOpt = selected.find((a) => a.aptitudeId === 'afinidade-ampliada')?.selectedOption;
+  if (has('afinidade-ampliada') && affinityOpt && tech.damageDice && elementsMatch(effectiveDamageType, affinityOpt)) {
+    const bonus = 1 + AU;
+    flatDamageDelta += bonus;
+    activeChips.push({
+      aptitudeId: 'afinidade-ampliada',
+      label: `Afinidade Ampliada (+${bonus})`
+    });
+  }
+
+  if (has('abencoado-pelas-faiscas-negras') && runtime.posKokusenCenaActive) {
+    const atkBonus = Math.floor(CL / 2);
+    const totalApt = AU + CL + BAR + DOM + ER;
+    attackBonusDelta += atkBonus;
+    if (tech.damageDice) flatDamageDelta += totalApt;
+    activeChips.push({
+      aptitudeId: 'abencoado-pelas-faiscas-negras',
+      label: `Pós-Kokusen (+${atkBonus} atk / +${totalApt} dano)`
+    });
+  }
+
+  return {
+    attackBonusDelta,
+    flatDamageDelta,
+    effectiveDamageType,
+    activeChips
+  };
+}
+

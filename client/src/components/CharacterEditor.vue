@@ -41,11 +41,16 @@ import {
   APTITUDE_CATEGORY_LABELS,
   APTITUDE_ACTION_LABELS,
   APTITUDE_CHOICE_OPTIONS,
+  ELEMENTAL_DAMAGE_TYPES,
+  TECHNIQUE_DAMAGE_TYPES,
   OFFICIAL_APTITUDE_ABILITIES,
   DOMAIN_AND_BARRIER_RULES,
   calculateEarnedAptitudePoints,
   evaluateAptitudePrerequisites,
   getAptitudeLiveMetrics,
+  resolveWeaponCombatProfile,
+  resolveTechniqueCombatProfile,
+  resolveDefensiveAptitudes,
   type AptitudeDefinition
 } from '../data/aptitudes';
 import {
@@ -89,6 +94,12 @@ import {
   calculateWeaponAttackBonus,
   calculateWeaponDamageBonus
 } from '../utils/characterCalculations';
+import {
+  resolveSpecializationProfile,
+  resolveSpecWeaponProfile,
+  resolveSpecTechniqueProfile,
+  adjustCriticalString
+} from '../utils/specializationAutomation';
 
 const props = defineProps<{
   initialData?: CharacterSheet | null;
@@ -183,13 +194,13 @@ const inteligencia = ref(props.initialData?.attributes.inteligencia ?? 10);
 const sabedoria = ref(props.initialData?.attributes.sabedoria ?? 10);
 const presenca = ref(props.initialData?.attributes.presenca ?? 10);
 
-// Modifiers
-const modFor = computed(() => calculateModifier(forca.value));
-const modDes = computed(() => calculateModifier(destreza.value));
-const modCon = computed(() => calculateModifier(constituicao.value));
-const modInt = computed(() => calculateModifier(inteligencia.value));
-const modSab = computed(() => calculateModifier(sabedoria.value));
-const modPre = computed(() => calculateModifier(presenca.value));
+// Base Modifiers (antes de Pináculo Físico; os efetivos ficam em specProfile.effectiveAttributes)
+const modFor = computed(() => calculateModifier(specProfile.value.effectiveAttributes.forca));
+const modDes = computed(() => calculateModifier(specProfile.value.effectiveAttributes.destreza));
+const modCon = computed(() => calculateModifier(specProfile.value.effectiveAttributes.constituicao));
+const modInt = computed(() => calculateModifier(specProfile.value.effectiveAttributes.inteligencia));
+const modSab = computed(() => calculateModifier(specProfile.value.effectiveAttributes.sabedoria));
+const modPre = computed(() => calculateModifier(specProfile.value.effectiveAttributes.presenca));
 
 // Automatic calculations (#11, #17)
 const calculatedTrainingBonus = computed(() => calculateTrainingBonus(level.value));
@@ -415,33 +426,124 @@ const ATTR_LABEL_MAP: Record<AttributeName, string> = {
   presenca: 'Presença (PRE)'
 };
 
+const specLiveContext = computed(() => ({
+  level: Number(level.value),
+  trainingBonus: calculatedTrainingBonus.value,
+  specializationId: effectiveSpecId.value,
+  isRestricted: isRestricted.value,
+  attributes: {
+    forca: Number(forca.value),
+    destreza: Number(destreza.value),
+    constituicao: Number(constituicao.value),
+    inteligencia: Number(inteligencia.value),
+    sabedoria: Number(sabedoria.value),
+    presenca: Number(presenca.value)
+  },
+  selectedAbilities: selectedSpecializationAbilities.value,
+  choices: specializationChoices.value,
+  weapons: weapons.value,
+  inventory: inventory.value,
+  skills: skills.value
+}));
+
+const specProfile = computed(() =>
+  resolveSpecializationProfile(specLiveContext.value, {})
+);
+
+const togglePinaculoAttr = (attr: AttributeName) => {
+  const current = [...(specializationChoices.value.pinaculoFisicoAttrs || ['forca', 'destreza'])];
+  const idx = current.indexOf(attr);
+  if (idx >= 0) {
+    current.splice(idx, 1);
+  } else {
+    if (current.length >= 2) current.shift();
+    current.push(attr);
+  }
+  specializationChoices.value = {
+    ...specializationChoices.value,
+    pinaculoFisicoAttrs: current
+  };
+};
+
+const toggleStringListChoice = (
+  field: 'dedicatedWeapons' | 'combatTechWeaponNames' | 'dominanciaTechIds' | 'manipulacaoTechIds',
+  value: string,
+  maxItems: number
+) => {
+  const current = [...(specializationChoices.value[field] || [])];
+  const idx = current.indexOf(value);
+  if (idx >= 0) {
+    current.splice(idx, 1);
+  } else {
+    if (current.length >= maxItems) current.shift();
+    current.push(value);
+  }
+  specializationChoices.value = {
+    ...specializationChoices.value,
+    [field]: current
+  };
+};
+
 const vitals = computed(() => {
+  const eff = specProfile.value.effectiveAttributes;
+  const effModFor = calculateModifier(eff.forca);
+  const effModDes = calculateModifier(eff.destreza);
+  const effModCon = calculateModifier(eff.constituicao);
+
   const base = calculateVitals(
     level.value,
     effectiveSpecId.value,
-    forca.value,
-    destreza.value,
-    constituicao.value,
-    inteligencia.value,
-    sabedoria.value,
-    presenca.value,
+    eff.forca,
+    eff.destreza,
+    eff.constituicao,
+    eff.inteligencia,
+    eff.sabedoria,
+    eff.presenca,
     isRestricted.value
   );
+
+  // Suporte: Físico Controlado (troca CON por PRE ou SAB com teto +4)
+  let hpSwapDelta = 0;
+  if (specProfile.value.swapConForHpAttr) {
+    const altMod = calculateModifier(eff[specProfile.value.swapConForHpAttr]);
+    const cappedAlt = specProfile.value.hpAttrCap !== null ? Math.min(specProfile.value.hpAttrCap, altMod) : altMod;
+    hpSwapDelta = Number(level.value) * (cappedAlt - effModCon);
+  }
+
   const hasRobustez = talents.value.some(t => t.talentId === 'robustez-aprimorada');
   const hasMobilidade = talents.value.some(t => t.talentId === 'tecnicas-de-mobilidade');
   const hasReacaoRapida = talents.value.some(t => t.talentId === 'tecnicas-de-reacao-rapida');
   const hasAuraMacica = !isRestricted.value && selectedAptitudes.value.some(a => a.aptitudeId === 'aura-macica');
   const hasRaioNegro = !isRestricted.value && selectedAptitudes.value.some(a => a.aptitudeId === 'raio-negro');
-  const auraMacicaBonus = hasAuraMacica ? (Number(aptitudes.value.aura) || 0) : 0;
+  const auraMacicaBonus = hasAuraMacica ? (Number(effectiveAptitudes.value.aura) || 0) : 0;
   const raioNegroPeBonus = hasRaioNegro ? Number(level.value) : 0;
   const equipBonus = equippedEffects.value;
   const overload = overloadState.value;
 
-  const totalMaxHp = base.maxHp + (hasRobustez ? Number(level.value) : 0) + equipBonus.maxHpBonus;
-  const totalMaxPe = Math.max(0, base.maxPe + raioNegroPeBonus);
-  const totalDefense = Math.max(0, base.defense + equipBonus.defenseBonus + overload.defensePenalty + auraMacicaBonus);
-  const totalMovement = Math.max(0, base.movement + (hasMobilidade ? 3 : 0) + overload.movementPenalty);
-  const totalRd = Math.max(0, base.damageReduction + equipBonus.rdBonus);
+  const defSwapDelta = specProfile.value.defense.useForInDefense ? (effModFor - effModDes) : 0;
+
+  const totalMaxHp = Math.max(
+    1,
+    base.maxHp + (hasRobustez ? Number(level.value) : 0) + equipBonus.maxHpBonus + specProfile.value.maxHpDelta + hpSwapDelta
+  );
+  const totalMaxPe = Math.max(0, base.maxPe + raioNegroPeBonus + specProfile.value.maxPeDelta);
+  const totalDefense = Math.max(
+    0,
+    base.defense +
+      equipBonus.defenseBonus +
+      overload.defensePenalty +
+      auraMacicaBonus +
+      defSwapDelta +
+      specProfile.value.defense.defenseBonus
+  );
+  const totalMovement = Math.max(
+    0,
+    base.movement + (hasMobilidade ? 3 : 0) + overload.movementPenalty + specProfile.value.movementDelta
+  );
+  const totalRd = Math.max(
+    0,
+    base.damageReduction + equipBonus.rdBonus + specProfile.value.defense.generalRd
+  );
 
   return {
     ...base,
@@ -451,7 +553,7 @@ const vitals = computed(() => {
     defense: totalDefense,
     movement: totalMovement,
     damageReduction: totalRd,
-    initiative: base.initiative + (hasReacaoRapida ? 5 : 0)
+    initiative: base.initiative + (hasReacaoRapida ? 5 : 0) + specProfile.value.initiativeDelta
   };
 });
 
@@ -499,7 +601,10 @@ const newTech = ref<Partial<Technique>>({
   actionType: 'Padrao',
   peCost: 2,
   range: 'Curto (9m)',
+  spellLevel: 1,
+  targetScope: 'alvo_unico',
   damageDice: '2d8',
+  damageType: 'Energético',
   description: ''
 });
 const showAddTechForm = ref(false);
@@ -512,7 +617,10 @@ const handleAddTechnique = () => {
     actionType: newTech.value.actionType || 'Padrao',
     peCost: Number(newTech.value.peCost) || 0,
     range: newTech.value.range?.trim() || 'Pessoal',
+    spellLevel: newTech.value.spellLevel !== undefined ? Number(newTech.value.spellLevel) : 1,
+    targetScope: newTech.value.targetScope || 'alvo_unico',
     damageDice: newTech.value.damageDice?.trim() || '',
+    damageType: newTech.value.damageType?.trim() || 'Energético',
     description: newTech.value.description?.trim() || ''
   });
   newTech.value = {
@@ -520,7 +628,10 @@ const handleAddTechnique = () => {
     actionType: 'Padrao',
     peCost: 2,
     range: 'Curto (9m)',
+    spellLevel: 1,
+    targetScope: 'alvo_unico',
     damageDice: '2d8',
+    damageType: 'Energético',
     description: ''
   };
   showAddTechForm.value = false;
@@ -591,18 +702,22 @@ const earnedAptitudePoints = computed(() =>
   calculateEarnedAptitudePoints(level.value, talents.value)
 );
 
+const effectiveAptitudes = computed<AptitudeLevels>(() => {
+  const b = specProfile.value.aptitudeLevelBonuses;
+  return {
+    aura: Math.min(5, (Number(aptitudes.value.aura) || 0) + (b.aura || 0)),
+    controleLeitura: Math.min(5, (Number(aptitudes.value.controleLeitura) || 0) + (b.controleLeitura || 0)),
+    barreira: Math.min(5, (Number(aptitudes.value.barreira) || 0) + (b.barreira || 0)),
+    dominio: Math.min(5, (Number(aptitudes.value.dominio) || 0) + (b.dominio || 0)),
+    energiaReversa: Math.min(5, (Number(aptitudes.value.energiaReversa) || 0) + (b.energiaReversa || 0))
+  };
+});
+
 const aptitudePrereqContext = computed(() => ({
   level: Number(level.value),
   isRestricted: isRestricted.value,
-  aptitudes: aptitudes.value,
-  attributes: {
-    forca: Number(forca.value),
-    destreza: Number(destreza.value),
-    constituicao: Number(constituicao.value),
-    inteligencia: Number(inteligencia.value),
-    sabedoria: Number(sabedoria.value),
-    presenca: Number(presenca.value)
-  },
+  aptitudes: effectiveAptitudes.value,
+  attributes: specProfile.value.effectiveAttributes,
   skills: skills.value,
   savingThrows: savingThrows.value,
   selectedAptitudes: selectedAptitudes.value
@@ -613,15 +728,8 @@ const aptitudeLiveContext = computed(() => {
   return {
     level: Number(level.value),
     trainingBonus: calculatedTrainingBonus.value,
-    aptitudes: aptitudes.value,
-    attributes: {
-      forca: Number(forca.value),
-      destreza: Number(destreza.value),
-      constituicao: Number(constituicao.value),
-      inteligencia: Number(inteligencia.value),
-      sabedoria: Number(sabedoria.value),
-      presenca: Number(presenca.value)
-    },
+    aptitudes: effectiveAptitudes.value,
+    attributes: specProfile.value.effectiveAttributes,
     selectedAptitudes: selectedAptitudes.value,
     specialization: isRestricted.value ? 'Restringido' : specObj?.name
   };
@@ -680,21 +788,97 @@ const filteredAptitudes = computed(() => {
   });
 });
 
+const getEditorWeaponProfile = (wp: Weapon) => {
+  const aptProf = resolveWeaponCombatProfile(wp, aptitudeLiveContext.value, props.initialData?.aptitudeRuntime || {}, isRestricted.value);
+  const specWep = resolveSpecWeaponProfile(wp, specLiveContext.value, props.initialData?.specRuntime || {}, specProfile.value);
+  return {
+    aptProf,
+    specWep,
+    extraDice: [...specWep.extraDice, ...aptProf.extraDice],
+    flatDamageDelta: aptProf.flatDamageDelta + specWep.flatDamageDelta,
+    attackBonusDelta: aptProf.attackBonusDelta + specWep.attackBonusDelta,
+    effectiveDamageDice: specWep.effectiveDamageDice,
+    effectiveCritical: adjustCriticalString(wp.critical, specWep.critMarginReduction),
+    damageTypeNote: aptProf.damageTypeNote,
+    activeChips: [
+      ...specWep.activeChips.map(c => ({ key: c.id, label: c.label })),
+      ...aptProf.activeChips.map(c => ({ key: c.aptitudeId, label: c.label }))
+    ]
+  };
+};
+
+const getEditorWeaponAttackBonus = (wp: Weapon) => {
+  const { specWep, attackBonusDelta } = getEditorWeaponProfile(wp);
+  const effectiveWp: Weapon = {
+    ...wp,
+    attackAttribute: specWep.effectiveAttackAttr || wp.attackAttribute,
+    isTrained: specWep.countsAsTrained || wp.isTrained
+  };
+  return (
+    calculateWeaponAttackBonus(effectiveWp, specProfile.value.effectiveAttributes, calculatedTrainingBonus.value) +
+    attackBonusDelta
+  );
+};
+
+const getEditorWeaponDamageBonus = (wp: Weapon) => {
+  const { specWep, flatDamageDelta } = getEditorWeaponProfile(wp);
+  const effectiveWp: Weapon = {
+    ...wp,
+    damageAttribute: specWep.removeDamageAttrMod ? 'nenhum' : (specWep.effectiveDamageAttr || wp.damageAttribute)
+  };
+  return (
+    calculateWeaponDamageBonus(effectiveWp, specProfile.value.effectiveAttributes) +
+    flatDamageDelta
+  );
+};
+
+const getEditorTechProfile = (tech: Technique) => {
+  const aptTech = resolveTechniqueCombatProfile(tech, aptitudeLiveContext.value, props.initialData?.aptitudeRuntime || {}, isRestricted.value);
+  const specTech = resolveSpecTechniqueProfile(tech, specLiveContext.value, props.initialData?.specRuntime || {}, specProfile.value);
+  return {
+    effectiveDamageType: aptTech.effectiveDamageType,
+    effectivePeCost: specTech.effectivePeCost,
+    extraDice: specTech.extraDice,
+    flatDamageDelta: aptTech.flatDamageDelta + specTech.flatDamageDelta,
+    activeChips: [
+      ...specTech.activeChips.map(c => ({ key: c.id, label: c.label })),
+      ...aptTech.activeChips.map(c => ({ key: c.aptitudeId, label: c.label }))
+    ]
+  };
+};
+
 const passiveAptitudeSummary = computed(() => {
   if (isRestricted.value) return [];
   const chips: string[] = [];
   const AU = Number(aptitudes.value.aura) || 0;
+  const CL = Number(aptitudes.value.controleLeitura) || 0;
   if (hasSelectedAptitude('aura-macica') && AU > 0) {
     chips.push(`Aura Maciça: +${AU} Defesa`);
   }
-  if (hasSelectedAptitude('aura-reforcada') && AU > 0) {
-    chips.push(`Aura Reforçada: RD Física ${2 * AU}`);
+  const defSummary = resolveDefensiveAptitudes(aptitudeLiveContext.value, {}, isRestricted.value);
+  for (const n of defSummary.notes) {
+    chips.push(n);
+  }
+  const afinidade = selectedAptitudes.value.find(a => a.aptitudeId === 'afinidade-ampliada');
+  if (afinidade) {
+    chips.push(`Afinidade Ampliada (${afinidade.selectedOption || 'Elemento'}): +${1 + AU} dano`);
+  }
+  const auraElem = selectedAptitudes.value.find(a => a.aptitudeId === 'aura-elemental');
+  if (auraElem) {
+    const die = AU >= 5 ? '1d10' : AU >= 3 ? '1d8' : AU >= 2 ? '1d6' : '1d4';
+    chips.push(`Aura Elemental (${auraElem.selectedOption || 'Elemento'}): +${die} em ataques não amaldiçoados`);
   }
   if (hasSelectedAptitude('aura-controlada') && Math.floor(AU / 2) > 0) {
     chips.push(`Aura Controlada: +${Math.floor(AU / 2)} Furtividade`);
   }
+  if (hasSelectedAptitude('aura-de-contencao') && Math.floor(AU / 2) > 0) {
+    chips.push(`Aura de Contenção: +${Math.floor(AU / 2)} Atletismo (Agarrar)`);
+  }
   if (hasSelectedAptitude('raio-negro')) {
     chips.push(`Raio Negro: +${Number(level.value)} PE Máx`);
+  }
+  if (hasSelectedAptitude('abencoado-pelas-faiscas-negras')) {
+    chips.push(`Faíscas Negras: Kokusen 19–20 (+${Math.floor(CL / 2)} atk / +${totalAptitudeLevels.value} dano pós-kokusen)`);
   }
   return chips;
 });
@@ -786,28 +970,23 @@ const filteredTalents = computed(() => {
   });
 });
 
-// Attribute helper
+// Attribute helper (usa atributos efetivos considerando Pináculo Físico)
 const getAttributeScore = (attr: AttributeName): number => {
-  switch (attr) {
-    case 'forca': return forca.value;
-    case 'destreza': return destreza.value;
-    case 'constituicao': return constituicao.value;
-    case 'inteligencia': return inteligencia.value;
-    case 'sabedoria': return sabedoria.value;
-    case 'presenca': return presenca.value;
-    default: return 10;
-  }
+  return specProfile.value.effectiveAttributes[attr] ?? 10;
 };
 
 const getSkillTotal = (attr: AttributeName, training: SkillTraining, otherBonus: number = 0, skillName?: string) => {
   const score = getAttributeScore(attr);
-  let extra = otherBonus;
+  let extra = (Number(otherBonus) || 0) + specProfile.value.allSkillBonus;
+  if (skillName && specProfile.value.skillBonuses[skillName]) {
+    extra += specProfile.value.skillBonuses[skillName];
+  }
   if (
     skillName === 'Furtividade' &&
     !isRestricted.value &&
     selectedAptitudes.value.some(a => a.aptitudeId === 'aura-controlada')
   ) {
-    extra += Math.floor((Number(aptitudes.value.aura) || 0) / 2);
+    extra += Math.floor((Number(effectiveAptitudes.value.aura) || 0) / 2);
   }
   return calculateSkillBonus(score, training, calculatedTrainingBonus.value, extra);
 };
@@ -827,24 +1006,29 @@ const savingThrows = ref<SavingThrowsMap>(
 const getSavingThrowTotal = (attr: AttributeName) => {
   const score = getAttributeScore(attr);
   const cfg = savingThrows.value[attr] || { trained: false, otherBonus: 0 };
-  return calculateSavingThrowBonus(score, cfg.trained, calculatedTrainingBonus.value, cfg.otherBonus);
+  const extra = (Number(cfg.otherBonus) || 0) + (specProfile.value.savingThrowBonuses[attr] || 0);
+  return calculateSavingThrowBonus(score, cfg.trained, calculatedTrainingBonus.value, extra);
 };
 
-// CD de Resistência de Técnicas e Habilidades: 8 + BT + Modificador Chave + Bônus de Equipamento
+// CD de Resistência de Técnicas e Habilidades: 8 + BT + Modificador Chave + Bônus Equip. + Bônus Especialização
 const spellSaveDC = computed(() => {
-  let keyAttrScore = inteligencia.value;
+  let keyAttrScore = getAttributeScore('inteligencia');
   if (specializationChoices.value.keyAttribute) {
     keyAttrScore = getAttributeScore(specializationChoices.value.keyAttribute);
   } else if (effectiveSpecId.value === 'suporte') {
-    keyAttrScore = Math.max(sabedoria.value, presenca.value);
+    keyAttrScore = Math.max(getAttributeScore('sabedoria'), getAttributeScore('presenca'));
   } else if (effectiveSpecId.value === 'controlador') {
-    keyAttrScore = Math.max(inteligencia.value, presenca.value);
+    keyAttrScore = Math.max(getAttributeScore('inteligencia'), getAttributeScore('presenca'));
   } else if (effectiveSpecId.value === 'especialista_combate') {
-    keyAttrScore = Math.max(forca.value, destreza.value, sabedoria.value);
+    keyAttrScore = Math.max(getAttributeScore('forca'), getAttributeScore('destreza'), getAttributeScore('sabedoria'));
   } else if (isRestricted.value || effectiveSpecId.value === 'lutador') {
-    keyAttrScore = Math.max(forca.value, destreza.value);
+    keyAttrScore = Math.max(getAttributeScore('forca'), getAttributeScore('destreza'));
   }
-  return calculateSaveDC(keyAttrScore, calculatedTrainingBonus.value, equippedEffects.value.cdBonus);
+  return calculateSaveDC(
+    keyAttrScore,
+    calculatedTrainingBonus.value,
+    equippedEffects.value.cdBonus + specProfile.value.dcBonus
+  );
 });
 
 // Armas & Teste de Armas
@@ -1007,7 +1191,12 @@ const newCustomItem = ref<{
 
 const physicalWeapons = computed(() => weapons.value.filter(isPhysicalWeapon));
 const usedSpaces = computed(() => calculateUsedSpaces(weapons.value, inventory.value));
-const carryLimit = computed(() => calculateCarryLimit(forca.value, inventoryCapacityBonus.value));
+const carryLimit = computed(() =>
+  calculateCarryLimit(
+    specProfile.value.effectiveAttributes.forca,
+    (Number(inventoryCapacityBonus.value) || 0) + specProfile.value.inventoryCapacityBonus
+  )
+);
 const overloadState = computed(() => getOverloadState(usedSpaces.value, carryLimit.value));
 const equippedEffects = computed(() => calculateEquippedEffects(inventory.value));
 const currentGradeBudget = computed(() => GRADE_EQUIPMENT_BUDGET[calculatedGrade.value] || GRADE_EQUIPMENT_BUDGET['Quarto Grau']);
@@ -1213,13 +1402,13 @@ const handleSave = () => {
     ? OFFICIAL_SPECIALIZATIONS.find(s => s.id === 'restringido')
     : (OFFICIAL_SPECIALIZATIONS.find(s => s.id === selectedSpecId.value) || OFFICIAL_SPECIALIZATIONS[0]);
 
-  // Percepção total para Atenção (p. 18) + bônus de Atenção Infalível (+5)
+  // Percepção total para Atenção (p. 18) + bônus de Atenção Infalível (+5) + Especialização
   const percepcaoSkill = skills.value.find((s: Skill) => s.name === 'Percepção');
   const percepcaoBonus = percepcaoSkill 
-    ? getSkillTotal('sabedoria', percepcaoSkill.training, percepcaoSkill.otherBonus || 0) 
+    ? getSkillTotal('sabedoria', percepcaoSkill.training, percepcaoSkill.otherBonus || 0, 'Percepção') 
     : modSab.value;
   const hasAtencaoInfalivel = talents.value.some(t => t.talentId === 'atencao-infalivel');
-  const attention = 10 + percepcaoBonus + (hasAtencaoInfalivel ? 5 : 0);
+  const attention = 10 + percepcaoBonus + (hasAtencaoInfalivel ? 5 : 0) + specProfile.value.attentionDelta;
 
   const sheet: CharacterSheet = {
     id: props.initialData?.id || `char-${Date.now()}`,
@@ -1277,8 +1466,10 @@ const handleSave = () => {
     bindingVows: bindingVows.value,
     aptitudes: isRestricted.value ? { ...DEFAULT_APTITUDE_LEVELS } : { ...aptitudes.value },
     selectedAptitudes: isRestricted.value ? [] : selectedAptitudes.value,
+    aptitudeRuntime: isRestricted.value ? undefined : props.initialData?.aptitudeRuntime,
     specializationAbilities: selectedSpecializationAbilities.value,
     specializationChoices: specializationChoices.value,
+    specRuntime: props.initialData?.specRuntime,
     talents: talents.value,
     savingThrows: savingThrows.value,
     weapons: weapons.value.map((w) => ({
@@ -1650,6 +1841,193 @@ const handleSave = () => {
               <option value="Especialista em Invocações">Especialista em Invocações</option>
               <option value="Unificação Focada">Unificação Focada</option>
             </select>
+          </div>
+
+          <div v-if="effectiveSpecId === 'especialista_tecnica' && level >= 10" class="spec-config-field">
+            <label class="choice-label">Foco Amaldiçoado (Nv 10):</label>
+            <select v-model="specializationChoices.cursedFocus" class="field-select-sm">
+              <option :value="undefined">Selecionar Foco...</option>
+              <option value="Destruição">Destruição (+dano em técnicas)</option>
+              <option value="Economia">Economia (+BT PE Máx / -PE em 1º nível)</option>
+              <option value="Refino">Refino (+1/2 BT CD e Ataque)</option>
+            </select>
+          </div>
+
+          <div v-if="effectiveSpecId === 'lutador'" class="spec-config-field">
+            <label class="checkbox-inline-label">
+              <input v-model="specializationChoices.corpoTreinadoUseDes" type="checkbox" />
+              <span>Corpo Treinado: Usar DES em Ataque Desarmado</span>
+            </label>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('lutador-musculos-desenvolvidos')" class="spec-config-field">
+            <label class="checkbox-inline-label">
+              <input
+                type="checkbox"
+                :checked="specializationChoices.musculosDesenvolvidosActive !== false"
+                @change="specializationChoices.musculosDesenvolvidosActive = ($event.target as HTMLInputElement).checked"
+              />
+              <span>Músculos Desenvolvidos: Usar FOR na Defesa</span>
+            </label>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('lutador-corpo-supremo')" class="spec-config-field">
+            <label class="choice-label">Corpo Supremo (RD Elemental Extra):</label>
+            <select v-model="specializationChoices.corpoSupremoExtraRdType" class="field-select-sm">
+              <option :value="undefined">Nenhum / Escolher...</option>
+              <option v-for="el in ELEMENTAL_DAMAGE_TYPES" :key="el" :value="el">{{ el }}</option>
+            </select>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('lutador-dedicacao-em-arma')" class="spec-config-field spec-config-wide">
+            <label class="choice-label">Dedicação em Arma (até 3 armas da ficha):</label>
+            <div class="spec-pill-picker">
+              <button
+                v-for="wp in weapons.filter(w => w.category !== 'Desarmado')"
+                :key="wp.id"
+                type="button"
+                class="spec-mini-pill"
+                :class="{ active: (specializationChoices.dedicatedWeapons || []).includes(wp.name) }"
+                @click="toggleStringListChoice('dedicatedWeapons', wp.name, 3)"
+              >
+                {{ wp.name }}
+              </button>
+              <span v-if="weapons.filter(w => w.category !== 'Desarmado').length === 0" class="spec-hint-muted">
+                Adicione armas na Aba 6 para vinculá-las aqui.
+              </span>
+            </div>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('especialista_combate-armas-escolhidas')" class="spec-config-field">
+            <label class="choice-label">Armas Escolhidas (Grupo):</label>
+            <select v-model="specializationChoices.armasEscolhidasGroup" class="field-select-sm">
+              <option :value="undefined">Selecionar Grupo...</option>
+              <option value="Espadas">Espadas</option>
+              <option value="Armas de Haste">Armas de Haste</option>
+              <option value="Machados">Machados</option>
+              <option value="Martelos">Martelos e Maças</option>
+              <option value="Facas/Adagas">Facas e Adagas</option>
+              <option value="Bastões/Clavas">Bastões e Clavas</option>
+              <option value="Arcos/Bestas">Arcos e Bestas</option>
+              <option value="Armas de Fogo">Armas de Fogo</option>
+              <option value="Arremesso">Armas de Arremesso</option>
+            </select>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('especialista_combate-guarda-estudada')" class="spec-config-field">
+            <label class="choice-label">Guarda Estudada (+2 TR):</label>
+            <select v-model="specializationChoices.guardaEstudadaSave" class="field-select-sm">
+              <option :value="undefined">Vontade (SAB - Padrão)</option>
+              <option v-for="(lbl, key) in ATTR_LABEL_MAP" :key="key" :value="key">{{ lbl }}</option>
+            </select>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('especialista_tecnica-energia-focalizada')" class="spec-config-field">
+            <label class="choice-label">Energia Focalizada (+1/2 Chave em TR):</label>
+            <select v-model="specializationChoices.energiaFocalizadaSave" class="field-select-sm">
+              <option :value="undefined">Vontade (SAB - Padrão)</option>
+              <option v-for="(lbl, key) in ATTR_LABEL_MAP" :key="key" :value="key">{{ lbl }}</option>
+            </select>
+          </div>
+
+          <div
+            v-if="isSpecAbilitySelected('especialista_tecnica-tecnicas-de-combate') || isSpecAbilitySelected('controlador-tecnicas-de-combate')"
+            class="spec-config-field spec-config-wide"
+          >
+            <label class="choice-label">Técnicas de Combate (Atributo & até 2 armas):</label>
+            <div class="spec-inline-controls">
+              <select v-model="specializationChoices.combatTechAttr" class="field-select-sm">
+                <option value="inteligencia">Inteligência (INT)</option>
+                <option value="sabedoria">Sabedoria (SAB)</option>
+                <option v-if="effectiveSpecId === 'controlador'" value="presenca">Presença (PRE)</option>
+              </select>
+              <div class="spec-pill-picker">
+                <button
+                  v-for="wp in weapons"
+                  :key="wp.id"
+                  type="button"
+                  class="spec-mini-pill"
+                  :class="{ active: (specializationChoices.combatTechWeaponNames || []).includes(wp.name) }"
+                  @click="toggleStringListChoice('combatTechWeaponNames', wp.name, 2)"
+                >
+                  {{ wp.name }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('especialista_tecnica-dominancia-em-feitico')" class="spec-config-field spec-config-wide">
+            <label class="choice-label">Dominância em Feitiço (até 2 técnicas: +2/-2 PE e bônus):</label>
+            <div class="spec-pill-picker">
+              <button
+                v-for="tech in techniques"
+                :key="tech.id"
+                type="button"
+                class="spec-mini-pill"
+                :class="{ active: (specializationChoices.dominanciaTechIds || []).includes(tech.id) }"
+                @click="toggleStringListChoice('dominanciaTechIds', tech.id, 2)"
+              >
+                {{ tech.name }}
+              </button>
+              <span v-if="techniques.length === 0" class="spec-hint-muted">Cadastre técnicas na Aba 7 para vinculá-las.</span>
+            </div>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('especialista_tecnica-manipulacao-perfeita')" class="spec-config-field spec-config-wide">
+            <label class="choice-label">Manipulação Perfeita (até 2 técnicas: 1/2 custo PE):</label>
+            <div class="spec-pill-picker">
+              <button
+                v-for="tech in techniques"
+                :key="tech.id"
+                type="button"
+                class="spec-mini-pill"
+                :class="{ active: (specializationChoices.manipulacaoTechIds || []).includes(tech.id) }"
+                @click="toggleStringListChoice('manipulacaoTechIds', tech.id, 2)"
+              >
+                {{ tech.name }}
+              </button>
+              <span v-if="techniques.length === 0" class="spec-hint-muted">Cadastre técnicas na Aba 7 para vinculá-las.</span>
+            </div>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('suporte-fisico-controlado')" class="spec-config-field">
+            <label class="choice-label">Físico Controlado (Atributo de PV):</label>
+            <select v-model="specializationChoices.fisicoControladoAttr" class="field-select-sm">
+              <option value="sabedoria">Sabedoria (SAB, máx +4)</option>
+              <option value="presenca">Presença (PRE, máx +4)</option>
+            </select>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('suporte-expandir-repertorio')" class="spec-config-field">
+            <label class="choice-label">Expandir Repertório (+2 Perícia):</label>
+            <select v-model="specializationChoices.expandirRepertorioSkill" class="field-select-sm">
+              <option :value="undefined">Selecionar Perícia...</option>
+              <option v-for="sk in skills" :key="sk.id" :value="sk.name">{{ sk.name }}</option>
+            </select>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('suporte-taticas-defensivas')" class="spec-config-field">
+            <label class="choice-label">Táticas Defensivas (Resistência Elemental):</label>
+            <select v-model="specializationChoices.taticasDefensivasElement" class="field-select-sm">
+              <option :value="undefined">Selecionar Elemento...</option>
+              <option v-for="el in ELEMENTAL_DAMAGE_TYPES" :key="el" :value="el">{{ el }}</option>
+            </select>
+          </div>
+
+          <div v-if="isSpecAbilitySelected('restringido-pinaculo-fisico')" class="spec-config-field spec-config-wide">
+            <label class="choice-label">Pináculo Físico (2 atributos físicos +{{ level >= 16 ? 4 : 2 }}):</label>
+            <div class="spec-pill-picker">
+              <button
+                v-for="attrKey in (['forca', 'destreza', 'constituicao'] as AttributeName[])"
+                :key="attrKey"
+                type="button"
+                class="spec-mini-pill"
+                :class="{ active: (specializationChoices.pinaculoFisicoAttrs || ['forca', 'destreza']).includes(attrKey) }"
+                @click="togglePinaculoAttr(attrKey)"
+              >
+                {{ ATTR_LABEL_MAP[attrKey] }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -2045,6 +2423,7 @@ const handleSave = () => {
             <div class="attr-card-header">FORÇA (FOR)</div>
             <input v-model.number="forca" type="number" min="1" max="30" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modFor >= 0 ? `+${modFor}` : modFor }}</strong></span>
+            <span v-if="specProfile.attributeBonusNotes.forca" class="attr-bonus-note">{{ specProfile.attributeBonusNotes.forca }} (Total: {{ specProfile.effectiveAttributes.forca }})</span>
             <span class="attr-sub">Dano físico e Atletismo</span>
           </div>
 
@@ -2052,6 +2431,7 @@ const handleSave = () => {
             <div class="attr-card-header">DESTREZA (DES)</div>
             <input v-model.number="destreza" type="number" min="1" max="30" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modDes >= 0 ? `+${modDes}` : modDes }}</strong></span>
+            <span v-if="specProfile.attributeBonusNotes.destreza" class="attr-bonus-note">{{ specProfile.attributeBonusNotes.destreza }} (Total: {{ specProfile.effectiveAttributes.destreza }})</span>
             <span class="attr-sub">Defesa, Acrobacia e Furtividade</span>
           </div>
 
@@ -2059,6 +2439,7 @@ const handleSave = () => {
             <div class="attr-card-header">CONSTITUIÇÃO (CON)</div>
             <input v-model.number="constituicao" type="number" min="1" max="30" class="attr-val-input" />
             <span class="attr-mod">Modificador: <strong>{{ modCon >= 0 ? `+${modCon}` : modCon }}</strong></span>
+            <span v-if="specProfile.attributeBonusNotes.constituicao" class="attr-bonus-note">{{ specProfile.attributeBonusNotes.constituicao }} (Total: {{ specProfile.effectiveAttributes.constituicao }})</span>
             <span class="attr-sub">Pontos de Vida e Fortitude</span>
           </div>
 
@@ -2104,19 +2485,19 @@ const handleSave = () => {
           <div class="summary-item">
             <span class="summary-label">Defesa</span>
             <span class="summary-value">{{ vitals.defense }}</span>
-            <span class="summary-formula">10 + Mod. Destreza ({{ modDes >= 0 ? `+${modDes}` : modDes }}) + Metade do Nível ({{ Math.floor(level / 2) }}) {{ isRestricted ? '+ Vigor Restringido' : '' }}</span>
+            <span class="summary-formula">10 + Mod. {{ specProfile.defense.useForInDefense ? 'Força' : 'Destreza' }} + Metade do Nível ({{ Math.floor(level / 2) }}) + Equip/Espec</span>
           </div>
 
           <div class="summary-item">
             <span class="summary-label">Deslocamento</span>
             <span class="summary-value">{{ vitals.movement }} metros</span>
-            <span class="summary-formula">{{ isRestricted ? '12 metros (Físico Abençoado)' : '9 metros (Padrão)' }}</span>
+            <span class="summary-formula">{{ isRestricted ? '12m base (Físico Abençoado)' : '9m base' }}{{ specProfile.movementDelta > 0 ? ` + ${specProfile.movementDelta}m Espec.` : '' }}</span>
           </div>
 
           <div class="summary-item">
             <span class="summary-label">Iniciativa</span>
-            <span class="summary-value">{{ modDes >= 0 ? `+${modDes}` : modDes }}</span>
-            <span class="summary-formula">Modificador de Destreza</span>
+            <span class="summary-value">{{ vitals.initiative >= 0 ? `+${vitals.initiative}` : vitals.initiative }}</span>
+            <span class="summary-formula">Mod. Destreza{{ specProfile.initiativeDelta > 0 ? ` + ${specProfile.initiativeDelta} Espec.` : '' }}</span>
           </div>
 
           <div class="summary-item">
@@ -2491,7 +2872,16 @@ const handleSave = () => {
 
           <div class="form-group">
             <label class="field-label">Tipo de Dano</label>
-            <input v-model="newWeapon.damageType" type="text" placeholder="Ex: Corte, Impacto, Perfuração, Amaldiçoado..." class="field-input" />
+            <input v-model="newWeapon.damageType" type="text" list="weapon-damage-types" placeholder="Ex: Corte, Impacto, Queimante (Fogo)..." class="field-input" />
+            <datalist id="weapon-damage-types">
+              <option value="Corte" />
+              <option value="Impacto" />
+              <option value="Perfuração" />
+              <option value="Balístico" />
+              <option value="Amaldiçoado" />
+              <option value="Energético" />
+              <option v-for="el in ELEMENTAL_DAMAGE_TYPES" :key="el" :value="el" />
+            </datalist>
           </div>
 
           <div class="form-group">
@@ -2567,31 +2957,44 @@ const handleSave = () => {
             <div class="wp-stat-box">
               <span class="wp-stat-label">Teste de Ataque</span>
               <span class="wp-stat-val text-blue">
-                1d20 {{ calculateWeaponAttackBonus(wp, { forca, destreza, constituicao, inteligencia, sabedoria, presenca }, calculatedTrainingBonus) >= 0 ? `+ ${calculateWeaponAttackBonus(wp, { forca, destreza, constituicao, inteligencia, sabedoria, presenca }, calculatedTrainingBonus)}` : `- ${Math.abs(calculateWeaponAttackBonus(wp, { forca, destreza, constituicao, inteligencia, sabedoria, presenca }, calculatedTrainingBonus))}` }}
+                1d20 {{ getEditorWeaponAttackBonus(wp) >= 0 ? `+ ${getEditorWeaponAttackBonus(wp)}` : `- ${Math.abs(getEditorWeaponAttackBonus(wp))}` }}
               </span>
             </div>
 
             <div class="wp-stat-box">
               <span class="wp-stat-label">Dano</span>
               <span class="wp-stat-val text-red">
-                {{ wp.damageDice }}
-                <template v-if="calculateWeaponDamageBonus(wp, { forca, destreza, constituicao, inteligencia, sabedoria, presenca }) !== 0">
-                  {{ calculateWeaponDamageBonus(wp, { forca, destreza, constituicao, inteligencia, sabedoria, presenca }) > 0 ? '+' : '-' }}
-                  {{ Math.abs(calculateWeaponDamageBonus(wp, { forca, destreza, constituicao, inteligencia, sabedoria, presenca })) }}
+                {{ getEditorWeaponProfile(wp).effectiveDamageDice }}
+                <template v-if="getEditorWeaponProfile(wp).extraDice.length > 0">
+                  + {{ getEditorWeaponProfile(wp).extraDice.join(' + ') }}
                 </template>
-                <span class="wp-damage-type">({{ wp.damageType }})</span>
+                <template v-if="getEditorWeaponDamageBonus(wp) !== 0">
+                  {{ getEditorWeaponDamageBonus(wp) > 0 ? '+' : '-' }}
+                  {{ Math.abs(getEditorWeaponDamageBonus(wp)) }}
+                </template>
+                <span class="wp-damage-type">({{ getEditorWeaponProfile(wp).damageTypeNote }})</span>
               </span>
             </div>
 
             <div class="wp-stat-box">
               <span class="wp-stat-label">Crítico</span>
-              <span class="wp-stat-val">{{ wp.critical || '20/x2' }}</span>
+              <span class="wp-stat-val">{{ getEditorWeaponProfile(wp).effectiveCritical }}</span>
             </div>
 
             <div class="wp-stat-box">
               <span class="wp-stat-label">Alcance</span>
               <span class="wp-stat-val">{{ wp.range || 'Corpo a corpo' }}</span>
             </div>
+          </div>
+
+          <div v-if="getEditorWeaponProfile(wp).activeChips.length > 0" class="apt-auto-chips-row">
+            <span
+              v-for="chip in getEditorWeaponProfile(wp).activeChips"
+              :key="chip.key"
+              class="apt-auto-chip"
+            >
+              ⚡ {{ chip.label }}
+            </span>
           </div>
 
           <div v-if="wp.properties" class="wp-props">
@@ -2657,7 +3060,12 @@ const handleSave = () => {
                   </div>
                   <p class="aptitude-desc">{{ apt.description }}</p>
                 </div>
-                <span class="aptitude-level-badge">Nível {{ aptitudes[apt.key] }}</span>
+                <span class="aptitude-level-badge">
+                  Nível {{ aptitudes[apt.key] }}
+                  <template v-if="specProfile.aptitudeLevelBonuses[apt.key] > 0">
+                    (+{{ specProfile.aptitudeLevelBonuses[apt.key] }} Espec. → {{ effectiveAptitudes[apt.key] }})
+                  </template>
+                </span>
               </div>
 
               <div class="aptitude-levels-row">
@@ -2747,7 +3155,15 @@ const handleSave = () => {
               </div>
               <button type="button" class="btn-remove" title="Remover aptidão" @click="removeAptitude(sel.instanceId)">✕</button>
             </div>
-            <div v-if="sel.selectedOption" class="selected-option-pill">
+            <div v-if="APTITUDE_CHOICE_OPTIONS[sel.aptitudeId]?.length" class="talent-choice-box" style="margin-bottom: 0.4rem;">
+              <label class="choice-label">Elemento:</label>
+              <select v-model="sel.selectedOption" class="field-select-sm">
+                <option v-for="opt in APTITUDE_CHOICE_OPTIONS[sel.aptitudeId]" :key="opt" :value="opt">
+                  {{ opt }}
+                </option>
+              </select>
+            </div>
+            <div v-else-if="sel.selectedOption" class="selected-option-pill">
               Elemento: <strong>{{ sel.selectedOption }}</strong>
             </div>
             <div v-if="getLiveMetric(sel.aptitudeId)" class="apt-live-metric-pill">
@@ -2932,6 +3348,27 @@ const handleSave = () => {
             </div>
 
             <div class="form-group">
+              <label class="field-label">Nível do Feitiço</label>
+              <select v-model.number="newTech.spellLevel" class="field-input">
+                <option :value="0">Sem nível</option>
+                <option :value="1">1º Nível</option>
+                <option :value="2">2º Nível</option>
+                <option :value="3">3º Nível</option>
+                <option :value="4">4º Nível</option>
+                <option :value="5">5º Nível</option>
+                <option :value="6">Técnica Máxima</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label class="field-label">Alvo</label>
+              <select v-model="newTech.targetScope" class="field-input">
+                <option value="alvo_unico">Alvo Único</option>
+                <option value="area">Área</option>
+              </select>
+            </div>
+
+            <div class="form-group">
               <label class="field-label">Alcance</label>
               <input v-model="newTech.range" type="text" placeholder="Ex: Toque, 9m, 18m" class="field-input" />
             </div>
@@ -2939,6 +3376,13 @@ const handleSave = () => {
             <div class="form-group">
               <label class="field-label">Dano / Efeito de Dados</label>
               <input v-model="newTech.damageDice" type="text" placeholder="Ex: 2d8 + 3, 3d10" class="field-input" />
+            </div>
+
+            <div class="form-group">
+              <label class="field-label">Tipo de Dano / Elemento</label>
+              <select v-model="newTech.damageType" class="field-input">
+                <option v-for="dt in TECHNIQUE_DAMAGE_TYPES" :key="dt" :value="dt">{{ dt }}</option>
+              </select>
             </div>
 
             <div class="form-group col-2">
@@ -2963,10 +3407,66 @@ const handleSave = () => {
               <button type="button" class="btn-remove" @click="removeTechnique(tech.id)">✕</button>
             </div>
             <div class="tech-meta">
-              <span>Custo: <strong>{{ tech.peCost }} PE</strong></span>
+              <span>
+                Custo:
+                <strong>{{ getEditorTechProfile(tech).effectivePeCost }} PE</strong>
+                <template v-if="getEditorTechProfile(tech).effectivePeCost !== tech.peCost">
+                  (base {{ tech.peCost }})
+                </template>
+              </span>
               <span>·</span>
               <span>Alcance: <strong>{{ tech.range }}</strong></span>
-              <span v-if="tech.damageDice">· Dano: <strong>{{ tech.damageDice }}</strong></span>
+              <span v-if="tech.damageDice">
+                · Dano:
+                <strong>
+                  {{ tech.damageDice }}
+                  <template v-if="getEditorTechProfile(tech).extraDice.length > 0">
+                    + {{ getEditorTechProfile(tech).extraDice.join(' + ') }}
+                  </template>
+                  <template v-if="getEditorTechProfile(tech).flatDamageDelta !== 0">
+                    {{ getEditorTechProfile(tech).flatDamageDelta > 0 ? '+' : '-' }}{{ Math.abs(getEditorTechProfile(tech).flatDamageDelta) }}
+                  </template>
+                </strong>
+              </span>
+              <span v-if="tech.damageType">· Tipo: <strong>{{ tech.damageType }}</strong></span>
+            </div>
+            <div class="tech-inline-config-row">
+              <div class="talent-choice-box">
+                <label class="choice-label">Nível:</label>
+                <select v-model.number="tech.spellLevel" class="field-select-sm">
+                  <option :value="undefined">Sem nível</option>
+                  <option :value="1">1º Nível</option>
+                  <option :value="2">2º Nível</option>
+                  <option :value="3">3º Nível</option>
+                  <option :value="4">4º Nível</option>
+                  <option :value="5">5º Nível</option>
+                  <option :value="6">Técnica Máxima</option>
+                </select>
+              </div>
+              <div class="talent-choice-box">
+                <label class="choice-label">Alvo:</label>
+                <select v-model="tech.targetScope" class="field-select-sm">
+                  <option :value="undefined">Alvo Único</option>
+                  <option value="alvo_unico">Alvo Único</option>
+                  <option value="area">Área</option>
+                </select>
+              </div>
+              <div v-if="tech.damageDice" class="talent-choice-box">
+                <label class="choice-label">Tipo de Dano:</label>
+                <select v-model="tech.damageType" class="field-select-sm">
+                  <option :value="undefined">Padrão (Energético)</option>
+                  <option v-for="dt in TECHNIQUE_DAMAGE_TYPES" :key="dt" :value="dt">{{ dt }}</option>
+                </select>
+              </div>
+            </div>
+            <div v-if="getEditorTechProfile(tech).activeChips.length > 0" class="apt-auto-chips-row">
+              <span
+                v-for="chip in getEditorTechProfile(tech).activeChips"
+                :key="chip.key"
+                class="apt-auto-chip"
+              >
+                ⚡ {{ chip.label }}
+              </span>
             </div>
             <p class="tech-desc">{{ tech.description }}</p>
           </div>
@@ -5939,5 +6439,82 @@ const handleSave = () => {
 .spec-ability-card.is-selected-card {
   border-color: rgba(16, 185, 129, 0.5);
   background: rgba(16, 185, 129, 0.04);
+}
+
+.apt-auto-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.45rem;
+}
+
+.apt-auto-chip {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 5px;
+  padding: 0.16rem 0.48rem;
+}
+
+.spec-config-wide {
+  flex: 1 1 100%;
+}
+
+.spec-inline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.spec-pill-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.spec-mini-pill {
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 6px;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.spec-mini-pill:hover {
+  border-color: #38bdf8;
+  color: var(--color-text-main);
+}
+
+.spec-mini-pill.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: #38bdf8;
+  color: #7dd3fc;
+}
+
+.spec-hint-muted {
+  font-size: 0.75rem;
+  color: var(--color-text-subtle);
+  font-style: italic;
+}
+
+.attr-bonus-note {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #34d399;
+  margin-top: 0.15rem;
+}
+
+.tech-inline-config-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
 }
 </style>

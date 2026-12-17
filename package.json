@@ -7,7 +7,7 @@
     "server"
   ],
   "scripts": {
-    "dev": "npm --workspace=client run build && node server/app.js",
+    "dev": "npm --workspace=client run build-only && node server/app.js",
     "build": "npm --workspace=client run build",
     "lint": "npm --workspace=client run lint",
     "start": "node server/app.js"

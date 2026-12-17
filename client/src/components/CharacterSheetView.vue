@@ -8,21 +8,36 @@ import type {
   AttributeName,
   AptitudeCategoryKey,
   AptitudeLevels,
+  AptitudeRuntimeState,
   SelectedAptitude,
+  SpecRuntimeState,
   InventoryItem,
   InventoryItemCategory
 } from '../types/character';
 import { OFFICIAL_APTITUDES, DEFAULT_APTITUDE_LEVELS } from '../types/character';
 import { SPECIALIZATION_BLOCKS, type SpecializationBlockInfo } from '../data/specializationAbilities';
 import {
+  resolveSpecId,
+  resolveSpecializationProfile,
+  resolveSpecWeaponProfile,
+  resolveSpecTechniqueProfile,
+  adjustCriticalString
+} from '../utils/specializationAutomation';
+import {
   APTITUDE_SIGLA_BY_KEY,
   APTITUDE_CATEGORY_LABELS,
   APTITUDE_ACTION_LABELS,
+  APTITUDE_CHOICE_OPTIONS,
+  ELEMENTAL_DAMAGE_TYPES,
+  TECHNIQUE_DAMAGE_TYPES,
   OFFICIAL_APTITUDE_ABILITIES,
   DOMAIN_AND_BARRIER_RULES,
   calculateEarnedAptitudePoints,
   getAptitudeLiveMetrics,
-  getAptitudeExecutableAction
+  getAptitudeExecutableAction,
+  resolveWeaponCombatProfile,
+  resolveTechniqueCombatProfile,
+  resolveDefensiveAptitudes
 } from '../data/aptitudes';
 import {
   ALL_WEAPON_CATALOG,
@@ -63,11 +78,24 @@ const emit = defineEmits<{
 
 // Mutable local vitals, aptitudes & inventory
 const currentHp = ref(props.sheet.status.currentHp);
+const tempHp = ref(props.sheet.status.tempHp || 0);
 const currentPe = ref(props.sheet.status.currentPe);
 const aptitudes = ref<AptitudeLevels>({
   ...DEFAULT_APTITUDE_LEVELS,
   ...(props.sheet.aptitudes || {})
 });
+const localSelectedAptitudes = ref<SelectedAptitude[]>(
+  props.sheet.selectedAptitudes ? JSON.parse(JSON.stringify(props.sheet.selectedAptitudes)) : []
+);
+const localTechniques = ref<Technique[]>(
+  props.sheet.techniques ? JSON.parse(JSON.stringify(props.sheet.techniques)) : []
+);
+const aptitudeRuntime = ref<AptitudeRuntimeState>(
+  props.sheet.aptitudeRuntime ? JSON.parse(JSON.stringify(props.sheet.aptitudeRuntime)) : {}
+);
+const specRuntime = ref<SpecRuntimeState>(
+  props.sheet.specRuntime ? JSON.parse(JSON.stringify(props.sheet.specRuntime)) : {}
+);
 const localWeapons = ref<Weapon[]>(
   props.sheet.weapons ? JSON.parse(JSON.stringify(props.sheet.weapons)) : []
 );
@@ -79,11 +107,22 @@ watch(
   () => props.sheet,
   (next) => {
     currentHp.value = next.status.currentHp;
+    tempHp.value = next.status.tempHp || 0;
     currentPe.value = next.status.currentPe;
     aptitudes.value = {
       ...DEFAULT_APTITUDE_LEVELS,
       ...(next.aptitudes || {})
     };
+    localSelectedAptitudes.value = next.selectedAptitudes
+      ? JSON.parse(JSON.stringify(next.selectedAptitudes))
+      : [];
+    localTechniques.value = next.techniques ? JSON.parse(JSON.stringify(next.techniques)) : [];
+    aptitudeRuntime.value = next.aptitudeRuntime
+      ? JSON.parse(JSON.stringify(next.aptitudeRuntime))
+      : {};
+    specRuntime.value = next.specRuntime
+      ? JSON.parse(JSON.stringify(next.specRuntime))
+      : {};
     localWeapons.value = next.weapons ? JSON.parse(JSON.stringify(next.weapons)) : [];
     localInventory.value = next.inventory ? JSON.parse(JSON.stringify(next.inventory)) : [];
   },
@@ -135,6 +174,16 @@ const alterHp = (amount: number) => {
   emitSheetUpdateDebounced();
 };
 
+const alterTempHp = (amount: number) => {
+  tempHp.value = Math.max(0, tempHp.value + amount);
+  emitSheetUpdateDebounced();
+};
+
+const resetTempHp = () => {
+  tempHp.value = 0;
+  emitSheetUpdateDebounced();
+};
+
 const alterPe = (amount: number) => {
   currentPe.value = Math.max(0, Math.min(props.sheet.status.maxPe, currentPe.value + amount));
   emitSheetUpdateDebounced();
@@ -155,7 +204,10 @@ const triggerActionNotice = (msg: string) => {
   }, 4500);
 };
 
-const sheetSelectedAptitudes = computed<SelectedAptitude[]>(() => props.sheet.selectedAptitudes || []);
+const sheetSelectedAptitudes = computed<SelectedAptitude[]>(() => localSelectedAptitudes.value);
+const hasAptitude = (id: string) =>
+  !props.sheet.build.isRestricted && sheetSelectedAptitudes.value.some(a => a.aptitudeId === id);
+
 const totalAptitudeLevels = computed(() =>
   Object.values(aptitudes.value).reduce((sum, val) => sum + (Number(val) || 0), 0)
 );
@@ -163,14 +215,129 @@ const earnedAptitudePoints = computed(() =>
   calculateEarnedAptitudePoints(props.sheet.progression.level, props.sheet.talents || [])
 );
 
+const effectiveSpecId = computed(() =>
+  resolveSpecId(props.sheet.build.specialization || '', props.sheet.build.isRestricted)
+);
+
+const specLiveContext = computed(() => ({
+  level: props.sheet.progression.level,
+  trainingBonus: props.sheet.progression.trainingBonus,
+  specializationId: effectiveSpecId.value,
+  isRestricted: props.sheet.build.isRestricted,
+  attributes: props.sheet.attributes,
+  selectedAbilities: props.sheet.specializationAbilities || [],
+  choices: props.sheet.specializationChoices,
+  weapons: localWeapons.value,
+  inventory: localInventory.value,
+  skills: props.sheet.skills
+}));
+
+const specBaselineProfile = computed(() =>
+  resolveSpecializationProfile(specLiveContext.value, {})
+);
+
+const specRuntimeProfile = computed(() =>
+  resolveSpecializationProfile(specLiveContext.value, specRuntime.value)
+);
+
+const effectiveAttributes = computed(() => specRuntimeProfile.value.effectiveAttributes);
+
+const effectiveAptitudes = computed<AptitudeLevels>(() => {
+  const b = specRuntimeProfile.value.aptitudeLevelBonuses;
+  return {
+    aura: Math.min(5, (Number(aptitudes.value.aura) || 0) + (b.aura || 0)),
+    controleLeitura: Math.min(5, (Number(aptitudes.value.controleLeitura) || 0) + (b.controleLeitura || 0)),
+    barreira: Math.min(5, (Number(aptitudes.value.barreira) || 0) + (b.barreira || 0)),
+    dominio: Math.min(5, (Number(aptitudes.value.dominio) || 0) + (b.dominio || 0)),
+    energiaReversa: Math.min(5, (Number(aptitudes.value.energiaReversa) || 0) + (b.energiaReversa || 0))
+  };
+});
+
+const hasSpecAb = (id: string) =>
+  (props.sheet.specializationAbilities || []).some(a => a.abilityId === id);
+
 const aptitudeLiveContext = computed(() => ({
   level: props.sheet.progression.level,
   trainingBonus: props.sheet.progression.trainingBonus,
-  aptitudes: aptitudes.value,
-  attributes: props.sheet.attributes,
+  aptitudes: effectiveAptitudes.value,
+  attributes: effectiveAttributes.value,
   selectedAptitudes: sheetSelectedAptitudes.value,
   specialization: props.sheet.build.specialization
 }));
+
+const defensiveSummary = computed(() =>
+  resolveDefensiveAptitudes(aptitudeLiveContext.value, aptitudeRuntime.value, props.sheet.build.isRestricted)
+);
+
+const runtimeDefenseDelta = computed(
+  () => specRuntimeProfile.value.defense.defenseBonus - specBaselineProfile.value.defense.defenseBonus
+);
+const runtimeMovementDelta = computed(
+  () => specRuntimeProfile.value.movementDelta - specBaselineProfile.value.movementDelta
+);
+const runtimeRdDelta = computed(
+  () => specRuntimeProfile.value.defense.generalRd - specBaselineProfile.value.defense.generalRd
+);
+const runtimeAttentionDelta = computed(
+  () => specRuntimeProfile.value.attentionDelta - specBaselineProfile.value.attentionDelta
+);
+
+const totalDisplayDefense = computed(
+  () => Math.max(0, (props.sheet.status.defense || 0) + runtimeDefenseDelta.value)
+);
+const totalDisplayMovement = computed(
+  () => Math.max(0, (props.sheet.status.movement || 0) + runtimeMovementDelta.value)
+);
+const totalDisplayRd = computed(
+  () => Math.max(0, (props.sheet.status.damageReduction || 0) + defensiveSummary.value.generalRdBonus + runtimeRdDelta.value)
+);
+const totalDisplayAttention = computed(
+  () => (props.sheet.status.attention || 10) + runtimeAttentionDelta.value
+);
+const totalDisplayInitiative = computed(() =>
+  props.sheet.status.initiative ??
+  (calculateModifier(effectiveAttributes.value.destreza) + specRuntimeProfile.value.initiativeDelta)
+);
+
+const hasCombatAptitudes = computed(() => {
+  if (props.sheet.build.isRestricted) return false;
+  const combatIds = [
+    'afinidade-ampliada',
+    'aura-elemental',
+    'absorcao-elemental',
+    'concentrar-aura',
+    'canalizar-em-golpe',
+    'canalizar-energia-reversa',
+    'golpe-com-aura',
+    'raio-negro',
+    'abencoado-pelas-faiscas-negras'
+  ];
+  return combatIds.some(id => hasAptitude(id));
+});
+
+// Parameterized input states for aptitude actions
+const projecaoPeChoice = ref(1 + (Number(aptitudes.value.controleLeitura) || 0));
+const erPerChoice = ref(1);
+const canalizarPeChoice = ref(Math.max(1, Number(aptitudes.value.controleLeitura) || 1));
+const canalizarErPerChoice = ref(1);
+const absorcaoElChoice = ref(ELEMENTAL_DAMAGE_TYPES[0]);
+const estimuloSkillPeChoice = ref(1);
+const auraAnuladoraCostChoice = ref(2);
+
+const maxCanalizarPe = computed(() => {
+  const cl = Number(aptitudes.value.controleLeitura) || 0;
+  return Math.max(1, cl + (hasAptitude('canalizacao-maxima') ? 1 : 0));
+});
+
+const maxErPer = computed(() => {
+  const er = Number(aptitudes.value.energiaReversa) || 0;
+  return Math.max(1, hasAptitude('cura-amplificada') ? 1 + er : 1 + Math.floor(er / 2));
+});
+
+const maxKokusenStacks = computed(() => {
+  const cl = Number(aptitudes.value.controleLeitura) || 0;
+  return Math.floor(cl / 2) + (hasAptitude('abencoado-pelas-faiscas-negras') ? 1 : 0);
+});
 
 const getSheetAptitudeLiveMetric = (aptitudeId: string) => {
   return getAptitudeLiveMetrics(aptitudeId, aptitudeLiveContext.value);
@@ -186,89 +353,18 @@ const getAptitudeActionTag = (aptitudeId: string) => {
   return APTITUDE_ACTION_LABELS[def.acao] || def.acao;
 };
 
-const activateAptitude = (apt: SelectedAptitude) => {
-  const action = getSheetAptitudeAction(apt.aptitudeId);
-  if (!action) return;
-
-  if (action.peCost > 0 && currentPe.value < action.peCost) {
+const spendPeOrNotify = (cost: number, actionName: string): boolean => {
+  if (cost <= 0) return true;
+  if (currentPe.value < cost) {
     const resourceName = props.sheet.build.isRestricted ? 'Estamina' : 'PE';
-    triggerActionNotice(`${resourceName} insuficiente! ${apt.name} custa ${action.peCost} (você tem ${currentPe.value}).`);
-    return;
+    triggerActionNotice(`${resourceName} insuficiente! ${actionName} custa ${cost} (você tem ${currentPe.value}).`);
+    return false;
   }
-
-  if (action.peCost > 0) {
-    alterPe(-action.peCost);
-  }
-
-  if (action.rollFormula) {
-    const entry = diceRollerFormula(
-      action.rollFormula,
-      `Aptidão: ${apt.name}`,
-      action.rollCategory || 'personalizado'
-    );
-    rollLog.value.unshift({
-      label: entry.label,
-      text: entry.breakdown,
-      total: entry.total,
-      isCrit: entry.isCrit
-    });
-    if (rollLog.value.length > 5) rollLog.value.pop();
-
-    if (action.healsSelf) {
-      alterHp(Math.max(1, entry.total));
-    }
-  } else {
-    rollLog.value.unshift({
-      label: `Aptidão: ${apt.name}`,
-      text: `${action.effectText}${action.peCost > 0 ? ` (-${action.peCost} PE)` : ''}`,
-      total: action.peCost
-    });
-    if (rollLog.value.length > 5) rollLog.value.pop();
-  }
+  alterPe(-cost);
+  return true;
 };
 
-const useTechnique = (tech: Technique) => {
-  if (tech.peCost > 0 && currentPe.value < tech.peCost) {
-    const resourceName = props.sheet.build.isRestricted ? 'Estamina' : 'PE';
-    triggerActionNotice(`${resourceName} insuficiente! ${tech.name} custa ${tech.peCost} (você tem ${currentPe.value}).`);
-    return;
-  }
-  alterPe(-tech.peCost);
-  if (tech.damageDice) {
-    const entry = diceRollerFormula(tech.damageDice, `Técnica: ${tech.name}`, 'dano');
-    rollLog.value.unshift({
-      label: entry.label,
-      text: entry.breakdown,
-      total: entry.total,
-      isCrit: entry.isCrit
-    });
-    if (rollLog.value.length > 5) rollLog.value.pop();
-  } else {
-    rollLog.value.unshift({
-      label: `Técnica Ativada`,
-      text: `${tech.name} (-${tech.peCost} ${props.sheet.build.isRestricted ? 'Estamina' : 'PE'})`,
-      total: tech.peCost
-    });
-    if (rollLog.value.length > 5) rollLog.value.pop();
-  }
-};
-
-const getSkillBonus = (sk: Skill) => {
-  const attrScore = props.sheet.attributes[sk.attribute] ?? 10;
-  let extra = sk.otherBonus || 0;
-  if (
-    sk.name === 'Furtividade' &&
-    !props.sheet.build.isRestricted &&
-    sheetSelectedAptitudes.value.some(a => a.aptitudeId === 'aura-controlada')
-  ) {
-    extra += Math.floor((Number(aptitudes.value.aura) || 0) / 2);
-  }
-  return calculateSkillBonus(attrScore, sk.training, props.sheet.progression.trainingBonus, extra);
-};
-
-const rollSkill = (sk: Skill) => {
-  const bonus = getSkillBonus(sk);
-  const entry = diceRollerD20(bonus, `Perícia: ${sk.name}`, 'pericia');
+const pushLogEntry = (entry: { label: string; breakdown: string; total: number; isCrit?: boolean }) => {
   rollLog.value.unshift({
     label: entry.label,
     text: entry.breakdown,
@@ -278,19 +374,546 @@ const rollSkill = (sk: Skill) => {
   if (rollLog.value.length > 5) rollLog.value.pop();
 };
 
+const toggleRuntimeFlag = (key: keyof AptitudeRuntimeState, peCost: number = 0, label: string = '') => {
+  const currentlyOn = !!aptitudeRuntime.value[key];
+  if (!currentlyOn && peCost > 0) {
+    if (!spendPeOrNotify(peCost, label)) return;
+  }
+  (aptitudeRuntime.value as Record<string, unknown>)[key] = !currentlyOn;
+  if (label) {
+    pushLogEntry({
+      label: `Aptidão: ${label}`,
+      breakdown: !currentlyOn
+        ? `Ativada${peCost > 0 ? ` (-${peCost} PE)` : ''}`
+        : 'Desativada',
+      total: !currentlyOn ? peCost : 0
+    });
+  }
+  emitSheetUpdateDebounced();
+};
+
+const setConcentrarAuraCount = (nextVal: number) => {
+  const maxAllowed = 1 + (Number(aptitudes.value.aura) || 0);
+  aptitudeRuntime.value.concentrarAuraCount = Math.max(0, Math.min(maxAllowed, Math.floor(nextVal)));
+  emitSheetUpdateDebounced();
+};
+
+const armCanalizarEmGolpe = (peAmount: number) => {
+  const pe = Math.max(1, Math.min(maxCanalizarPe.value, Math.floor(peAmount)));
+  if (!spendPeOrNotify(pe, 'Canalizar em Golpe')) return;
+  aptitudeRuntime.value.canalizarPeSpent = pe;
+  aptitudeRuntime.value.canalizarEnergiaReversaPerSpent = 0;
+  const die = hasAptitude('canalizacao-maxima') ? 'd10' : hasAptitude('canalizacao-avancada') ? 'd8' : 'd6';
+  const auBonus = hasAptitude('canalizacao-maxima') ? (Number(aptitudes.value.aura) || 0) : 0;
+  pushLogEntry({
+    label: 'Aptidão: Canalizar em Golpe',
+    breakdown: `Armado para o próximo ataque: +${pe}${die}${auBonus > 0 ? `+${auBonus}` : ''} (-${pe} PE)`,
+    total: pe
+  });
+  emitSheetUpdateDebounced();
+};
+
+const armCanalizarEr = (perAmount: number) => {
+  const bt = props.sheet.progression.trainingBonus || 2;
+  const per = Math.max(1, Math.min(bt, Math.floor(perAmount)));
+  const peCost = per * 2;
+  if (!spendPeOrNotify(peCost, 'Canalizar Energia Reversa')) return;
+  aptitudeRuntime.value.canalizarEnergiaReversaPerSpent = per;
+  aptitudeRuntime.value.canalizarPeSpent = 0;
+  pushLogEntry({
+    label: 'Aptidão: Canalizar Energia Reversa',
+    breakdown: `Armado vs Maldição: +${per * 2}d6 Energia Reversa (-${peCost} PE)`,
+    total: peCost
+  });
+  emitSheetUpdateDebounced();
+};
+
+const armAbsorcaoElemental = (element: string) => {
+  aptitudeRuntime.value.absorcaoElementalElement = element;
+  const au = Math.max(1, Number(aptitudes.value.aura) || 1);
+  const die = au >= 5 ? 'd10' : au >= 3 ? 'd8' : 'd6';
+  pushLogEntry({
+    label: 'Aptidão: Absorção Elemental',
+    breakdown: `Reação armada para próximo ataque: +${au}${die} (${element})`,
+    total: 0
+  });
+  emitSheetUpdateDebounced();
+};
+
+const armGolpeComAura = () => {
+  if (aptitudeRuntime.value.golpeComAuraArmed) {
+    aptitudeRuntime.value.golpeComAuraArmed = false;
+    emitSheetUpdateDebounced();
+    return;
+  }
+  if (!spendPeOrNotify(1, 'Golpe com Aura')) return;
+  aptitudeRuntime.value.golpeComAuraArmed = true;
+  const au = Number(aptitudes.value.aura) || 0;
+  pushLogEntry({
+    label: 'Aptidão: Golpe com Aura',
+    breakdown: `Imbuído no próximo golpe (-1 PE · CD da aura +${au} → CD ${spellSaveDC.value + au})`,
+    total: 1
+  });
+  emitSheetUpdateDebounced();
+};
+
+const castProjetarEnergia = (mode: 'attack' | 'damage') => {
+  const cl = Number(aptitudes.value.controleLeitura) || 0;
+  const pts = Math.max(1, Math.min(1 + cl, Math.floor(projecaoPeChoice.value) || 1));
+  const isMax = hasAptitude('projecao-maxima');
+  const isAdv = isMax || hasAptitude('projecao-avancada');
+  const mods = Object.values(props.sheet.attributes).map(v => calculateModifier(v));
+  const maxAttrMod = Math.max(...mods);
+  const bt = props.sheet.progression.trainingBonus || 2;
+
+  if (mode === 'attack') {
+    const atkBonus = maxAttrMod + bt + (isMax ? 6 : isAdv ? 2 : 0);
+    const entry = diceRollerAttack(atkBonus, '20', 'Projetar Energia');
+    pushLogEntry(entry);
+    return;
+  }
+
+  if (!spendPeOrNotify(pts, 'Projetar Energia')) return;
+  const dicePerPt = isMax ? 3 : isAdv ? 2 : 1;
+  const dieSides = isAdv ? 'd8' : 'd10';
+  const flatMod = isAdv ? maxAttrMod * 2 : maxAttrMod;
+  const formula = `${pts * dicePerPt}${dieSides}${flatMod >= 0 ? `+${flatMod}` : flatMod}`;
+  const entry = diceRollerFormula(formula, `Projetar Energia (-${pts} PE · Energético)`, 'dano');
+  pushLogEntry(entry);
+};
+
+const castEnergiaReversa = () => {
+  const per = Math.max(1, Math.min(maxErPer.value, Math.floor(erPerChoice.value) || 1));
+  const peCost = per * 2;
+  if (!spendPeOrNotify(peCost, 'Energia Reversa')) return;
+
+  const lvl = props.sheet.progression.level;
+  const isAmp = hasAptitude('cura-amplificada');
+  const diceBase = 2 + (lvl >= 10 ? 1 : 0) + (lvl >= 15 ? 1 : 0) + (lvl >= 20 ? 1 : 0);
+  const die = isAmp ? 'd8' : 'd6';
+  const erMod = Math.max(
+    calculateModifier(props.sheet.attributes.presenca),
+    calculateModifier(props.sheet.attributes.sabedoria)
+  );
+  const flatMod = isAmp ? erMod * 2 : erMod;
+  const formula = `${per * diceBase}${die}${flatMod >= 0 ? `+${flatMod}` : flatMod}`;
+  const entry = diceRollerFormula(formula, `Energia Reversa (${per} PER / -${peCost} PE)`, 'personalizado');
+  pushLogEntry(entry);
+  alterHp(Math.max(1, entry.total));
+};
+
+const useAuraAnuladora = (peCost: number) => {
+  const used = aptitudeRuntime.value.auraAnuladoraUsed || 0;
+  const maxUses = props.sheet.progression.trainingBonus || 2;
+  if (used >= maxUses) {
+    triggerActionNotice(`Aura Anuladora sem usos (${used}/${maxUses}). Faça um Descanso Longo para recuperar.`);
+    return;
+  }
+  if (!spendPeOrNotify(peCost, 'Aura Anuladora')) return;
+  aptitudeRuntime.value.auraAnuladoraUsed = used + 1;
+  pushLogEntry({
+    label: 'Aptidão: Aura Anuladora',
+    breakdown: `Condição ignorada (-${peCost} PE · Uso ${used + 1}/${maxUses})`,
+    total: peCost
+  });
+  emitSheetUpdateDebounced();
+};
+
+const useAuraDeContencao = (spendPeForAdv: boolean) => {
+  const au = Number(aptitudes.value.aura) || 0;
+  const maxUses = Math.max(1, Math.floor(au / 2));
+  const used = aptitudeRuntime.value.auraDeContencaoUsed || 0;
+  if (spendPeForAdv) {
+    if (used >= maxUses) {
+      triggerActionNotice(`Aura de Contenção sem usos nesta cena (${used}/${maxUses}).`);
+      return;
+    }
+    if (!spendPeOrNotify(1, 'Aura de Contenção')) return;
+    aptitudeRuntime.value.auraDeContencaoUsed = used + 1;
+  }
+  const atletismo = props.sheet.skills.find(s => s.name.toLowerCase() === 'atletismo');
+  const baseBonus = atletismo ? getSkillBonus(atletismo) : calculateModifier(props.sheet.attributes.forca);
+  const grappleBonus = baseBonus + Math.floor(au / 2);
+  const entry = diceRollerD20(grappleBonus, 'Atletismo (Agarrar · Aura de Contenção)', 'pericia', {
+    advantageMode: spendPeForAdv ? 'vantagem' : 'normal'
+  });
+  pushLogEntry(entry);
+  if (spendPeForAdv) emitSheetUpdateDebounced();
+};
+
+const activateDurabilityAptitude = (
+  activeKey: 'dominioSimplesActive' | 'cestaOcaActive',
+  durKey: 'dominioSimplesDurability' | 'cestaOcaDurability',
+  peCost: number,
+  label: string
+) => {
+  const bar = Number(aptitudes.value.barreira) || 0;
+  const maxDur = bar + 1;
+  if (!aptitudeRuntime.value[activeKey]) {
+    if (!spendPeOrNotify(peCost, label)) return;
+    aptitudeRuntime.value[activeKey] = true;
+    aptitudeRuntime.value[durKey] = maxDur;
+    pushLogEntry({
+      label: `Aptidão: ${label}`,
+      breakdown: `Ativada (-${peCost} PE · Durabilidade ${maxDur}/${maxDur})`,
+      total: peCost
+    });
+  } else {
+    aptitudeRuntime.value[activeKey] = false;
+  }
+  emitSheetUpdateDebounced();
+};
+
+const alterDurability = (
+  activeKey: 'dominioSimplesActive' | 'cestaOcaActive',
+  durKey: 'dominioSimplesDurability' | 'cestaOcaDurability',
+  delta: number
+) => {
+  const maxDur = (Number(aptitudes.value.barreira) || 0) + 1;
+  const curr = aptitudeRuntime.value[durKey] ?? maxDur;
+  const next = Math.max(0, Math.min(maxDur, curr + delta));
+  aptitudeRuntime.value[durKey] = next;
+  if (next === 0) aptitudeRuntime.value[activeKey] = false;
+  emitSheetUpdateDebounced();
+};
+
+const wallMaxHp = computed(() => {
+  const bar = Number(aptitudes.value.barreira) || 0;
+  const lvl = Math.max(1, props.sheet.progression.level || 1);
+  return hasAptitude('paredes-resistentes')
+    ? 10 + bar * lvl
+    : 5 + bar * Math.floor(lvl / 2);
+});
+
+const erectBarrierWall = () => {
+  const walls = aptitudeRuntime.value.barreiraWalls || [];
+  if (walls.length >= 6) {
+    triggerActionNotice('Máximo de 6 paredes de barreira erguidas ao mesmo tempo.');
+    return;
+  }
+  if (!spendPeOrNotify(1, 'Técnicas de Barreira')) return;
+  const hp = wallMaxHp.value;
+  aptitudeRuntime.value.barreiraWalls = [
+    ...walls,
+    { id: `wall-${Date.now()}-${Math.floor(Math.random() * 1000)}`, hp, maxHp: hp }
+  ];
+  pushLogEntry({
+    label: 'Aptidão: Parede de Barreira',
+    breakdown: `Parede erguida (-1 PE · ${hp} PV · 1,5m)`,
+    total: 1
+  });
+  emitSheetUpdateDebounced();
+};
+
+const alterWallHp = (wallId: string, delta: number) => {
+  const walls = aptitudeRuntime.value.barreiraWalls || [];
+  aptitudeRuntime.value.barreiraWalls = walls
+    .map(w => (w.id === wallId ? { ...w, hp: Math.max(0, Math.min(w.maxHp, w.hp + delta)) } : w))
+    .filter(w => w.hp > 0);
+  emitSheetUpdateDebounced();
+};
+
+const useEstimuloMuscular = (kind: 'movimento' | 'pericia' | 'empurrar' | 'pular') => {
+  const adv = hasAptitude('estimulo-muscular-avancado');
+  const cl = Math.max(1, Number(aptitudes.value.controleLeitura) || 1);
+  if (kind === 'movimento') {
+    const cost = adv ? 2 : 1;
+    if (!spendPeOrNotify(cost, 'Estímulo Muscular (Movimento)')) return;
+    const bonusM = adv ? props.sheet.status.movement : props.sheet.status.movement / 2;
+    pushLogEntry({
+      label: 'Estímulo Muscular: Movimento',
+      breakdown: `+${bonusM}m de deslocamento (-${cost} PE)`,
+      total: cost
+    });
+  } else if (kind === 'pular') {
+    if (!spendPeOrNotify(1, 'Estímulo Muscular (Pular)')) return;
+    pushLogEntry({
+      label: 'Estímulo Muscular: Pular',
+      breakdown: 'Distância de salto dobrada (-1 PE)',
+      total: 1
+    });
+  } else if (kind === 'empurrar') {
+    if (!spendPeOrNotify(2, 'Estímulo Muscular (Empurrar)')) return;
+    const dist = cl * (adv ? 3 : 1.5);
+    pushLogEntry({
+      label: 'Estímulo Muscular: Empurrar/Arremessar',
+      breakdown: `+${dist}m de distância (-2 PE)`,
+      total: 2
+    });
+  } else if (kind === 'pericia') {
+    const pe = Math.max(1, Math.min(cl, Math.floor(estimuloSkillPeChoice.value) || 1));
+    if (!spendPeOrNotify(pe, 'Estímulo Muscular (Perícia)')) return;
+    const mult = adv ? 2 : 1;
+    aptitudeRuntime.value.estimuloMuscularSkillPe = pe;
+    pushLogEntry({
+      label: 'Estímulo Muscular: Perícia',
+      breakdown: `Armado p/ próximo teste de perícia: +${pe * mult} (-${pe} PE)`,
+      total: pe
+    });
+    emitSheetUpdateDebounced();
+  }
+};
+
+const rollAptitudeSkillCheck = (skillName: string, label: string, extraFlatBonus: number = 0) => {
+  const sk = props.sheet.skills.find(s => s.name.toLowerCase() === skillName.toLowerCase());
+  const baseBonus = sk ? getSkillBonus(sk) : 0;
+  const entry = diceRollerD20(baseBonus + extraFlatBonus, label, 'pericia');
+  pushLogEntry(entry);
+};
+
+const armAuraControladaFull = () => {
+  if (aptitudeRuntime.value.auraControladaFullNext) {
+    aptitudeRuntime.value.auraControladaFullNext = false;
+    emitSheetUpdateDebounced();
+    return;
+  }
+  if (!spendPeOrNotify(1, 'Aura Controlada')) return;
+  aptitudeRuntime.value.auraControladaFullNext = true;
+  const au = Number(aptitudes.value.aura) || 0;
+  pushLogEntry({
+    label: 'Aptidão: Aura Controlada',
+    breakdown: `Próximo teste de Furtividade usará AU completo (+${au} em vez de +${Math.floor(au / 2)}) (-1 PE)`,
+    total: 1
+  });
+  emitSheetUpdateDebounced();
+};
+
+const resetSceneAptitudes = () => {
+  aptitudeRuntime.value = {
+    ...aptitudeRuntime.value,
+    auraEmbacadaActive: false,
+    auraExcessivaActive: false,
+    auraImpenetravelActive: false,
+    casuloDeEnergiaActive: false,
+    auraLaceranteActive: false,
+    revestimentoDeDominioActive: false,
+    dominioSimplesActive: false,
+    cestaOcaActive: false,
+    concentrarAuraCount: 0,
+    canalizarPeSpent: 0,
+    canalizarEnergiaReversaPerSpent: 0,
+    absorcaoElementalElement: undefined,
+    golpeComAuraArmed: false,
+    auraControladaFullNext: false,
+    estimuloMuscularSkillPe: 0,
+    conscienciaAbsolutaStacks: 0,
+    posKokusenCenaActive: false,
+    auraDeContencaoUsed: 0,
+    barreiraWalls: []
+  };
+  specRuntime.value = {
+    ...specRuntime.value,
+    empolgacaoLevel: specRuntimeProfile.value.empolgacaoStart,
+    ajusteActive: false,
+    trabalhoDePesActive: false,
+    trabalhoDePesBonus: 0,
+    impactoMistoActive: false,
+    ataqueInconsequenteActive: false,
+    brutalidadeActive: false,
+    brutalidadeExtraTiers: 0,
+    brutalidadeSanguinariaStacks: 0,
+    armasAbsolutasMode: 'off',
+    activePostures: [],
+    devastacaoStacks: 0,
+    espiritoDeLutaActive: false,
+    espiritoIncansavelActive: false,
+    precisaoDefinitivaStacks: 0,
+    arremessosPotentesActive: false,
+    ataqueConcentradoActive: false,
+    conjuracaoDefensivaSpellLevel: 0,
+    sobrecarregarPe: 0,
+    ciclagemMalditaActive: false,
+    combateAmaldicoadoActive: false,
+    versatilidadeSuporteActive: false,
+    necessidadeDeContinuarUsed: 0,
+    surtoAdrenalinaActive: false,
+    adrenalinaAbsolutaActive: false,
+    adrenalinaIntensificadoraActive: false,
+    cacadorDeFeiticeirosTiers: 0,
+    focoNoInimigoActive: false,
+    ataqueFurtivoActive: false
+  };
+  tempHp.value = 0;
+  triggerActionNotice('Buffs de cena e PV Temporários limpos.');
+  emitSheetUpdateDebounced();
+};
+
+const performLongRest = () => {
+  resetSceneAptitudes();
+  aptitudeRuntime.value.auraAnuladoraUsed = 0;
+  specRuntime.value = {
+    ...specRuntime.value,
+    puxarUmArUsed: 0,
+    revigorarUsed: 0,
+    preparoPoints: specRuntimeProfile.value.preparoMax,
+    ateUltimaGotaUsed: 0,
+    versatilidadeSuporteUsed: 0,
+    suporteEmCombateUsed: 0,
+    medicinaInfalivelUsed: 0,
+    medicinaInfalivelMaximizeNext: false,
+    aindaDePeUsed: 0
+  };
+  currentHp.value = props.sheet.status.maxHp;
+  currentPe.value = props.sheet.status.maxPe;
+  triggerActionNotice('Descanso Longo concluído: PV, PE/Estamina e usos restaurados!');
+  emitSheetUpdateDebounced();
+};
+
+const activateAptitude = (apt: SelectedAptitude) => {
+  const action = getSheetAptitudeAction(apt.aptitudeId);
+  if (!action) return;
+
+  if (!spendPeOrNotify(action.peCost, apt.name)) return;
+
+  if (action.rollFormula) {
+    const entry = diceRollerFormula(
+      action.rollFormula,
+      `Aptidão: ${apt.name}`,
+      action.rollCategory || 'personalizado'
+    );
+    pushLogEntry(entry);
+
+    if (action.healsSelf) {
+      alterHp(Math.max(1, entry.total));
+    } else if (apt.aptitudeId === 'aura-drenadora') {
+      alterTempHp(Math.max(0, entry.total));
+    }
+  } else {
+    pushLogEntry({
+      label: `Aptidão: ${apt.name}`,
+      breakdown: `${action.effectText}${action.peCost > 0 ? ` (-${action.peCost} PE)` : ''}`,
+      total: action.peCost
+    });
+    if (apt.aptitudeId === 'cobrir-se' || apt.aptitudeId === 'cobertura-avancada') {
+      const cl = Number(aptitudes.value.controleLeitura) || 0;
+      const cost = 2 + 2 * cl;
+      const perPt = hasAptitude('cobertura-avancada') ? 8 : 4;
+      alterTempHp(cost * perPt);
+    }
+  }
+};
+
+const getTechniqueProfile = (tech: Technique) => {
+  const aptTech = resolveTechniqueCombatProfile(
+    tech,
+    aptitudeLiveContext.value,
+    aptitudeRuntime.value,
+    props.sheet.build.isRestricted
+  );
+  const specTech = resolveSpecTechniqueProfile(
+    tech,
+    specLiveContext.value,
+    specRuntime.value,
+    specRuntimeProfile.value
+  );
+  return {
+    effectiveDamageType: aptTech.effectiveDamageType,
+    effectivePeCost: specTech.effectivePeCost,
+    extraDice: specTech.extraDice,
+    flatDamageDelta: aptTech.flatDamageDelta + specTech.flatDamageDelta,
+    dcDelta: specTech.dcDelta,
+    consumesCiclagem: specTech.consumesCiclagem,
+    activeChips: [
+      ...specTech.activeChips.map(c => ({ key: c.id, label: c.label })),
+      ...aptTech.activeChips.map(c => ({ key: c.aptitudeId, label: c.label }))
+    ]
+  };
+};
+
+const useTechnique = (tech: Technique) => {
+  const profile = getTechniqueProfile(tech);
+  const cost = profile.effectivePeCost;
+  if (!spendPeOrNotify(cost, tech.name)) return;
+  if (tech.damageDice) {
+    const diceExpr = profile.extraDice.length > 0
+      ? `${tech.damageDice}+${profile.extraDice.join('+')}`
+      : tech.damageDice;
+    const formula = profile.flatDamageDelta !== 0
+      ? `${diceExpr}${profile.flatDamageDelta > 0 ? '+' : ''}${profile.flatDamageDelta}`
+      : diceExpr;
+    const entry = diceRollerFormula(
+      formula,
+      `Técnica: ${tech.name} (${profile.effectiveDamageType} · -${cost} PE)`,
+      'dano'
+    );
+    pushLogEntry(entry);
+  } else {
+    pushLogEntry({
+      label: `Técnica Ativada`,
+      breakdown: `${tech.name} (-${cost} ${props.sheet.build.isRestricted ? 'Estamina' : 'PE'})`,
+      total: cost
+    });
+  }
+  let dirty = false;
+  if (profile.consumesCiclagem) {
+    specRuntime.value.ciclagemMalditaActive = false;
+    dirty = true;
+  }
+  if ((specRuntime.value.sobrecarregarPe || 0) > 0) {
+    specRuntime.value.sobrecarregarPe = 0;
+    dirty = true;
+  }
+  if (dirty) emitSheetUpdateDebounced();
+};
+
+const getSkillBonus = (sk: Skill) => {
+  const attrScore = effectiveAttributes.value[sk.attribute] ?? 10;
+  let extra = (sk.otherBonus || 0) + specRuntimeProfile.value.allSkillBonus;
+  if (specRuntimeProfile.value.skillBonuses[sk.name]) {
+    extra += specRuntimeProfile.value.skillBonuses[sk.name];
+  }
+  const au = Number(effectiveAptitudes.value.aura) || 0;
+  if (
+    sk.name === 'Furtividade' &&
+    hasAptitude('aura-controlada')
+  ) {
+    extra += aptitudeRuntime.value.auraControladaFullNext ? au : Math.floor(au / 2);
+  }
+  if (aptitudeRuntime.value.estimuloMuscularSkillPe) {
+    const mult = hasAptitude('estimulo-muscular-avancado') ? 2 : 1;
+    extra += aptitudeRuntime.value.estimuloMuscularSkillPe * mult;
+  }
+  const effectiveTraining =
+    sk.training === 'destreinado' && specRuntime.value.versatilidadeSuporteActive
+      ? 'treinado'
+      : sk.training;
+  return calculateSkillBonus(attrScore, effectiveTraining, props.sheet.progression.trainingBonus, extra);
+};
+
+const rollSkill = (sk: Skill) => {
+  const bonus = getSkillBonus(sk);
+  const entry = diceRollerD20(bonus, `Perícia: ${sk.name}`, 'pericia');
+  pushLogEntry(entry);
+  let consumed = false;
+  if (sk.name === 'Furtividade' && aptitudeRuntime.value.auraControladaFullNext) {
+    aptitudeRuntime.value.auraControladaFullNext = false;
+    consumed = true;
+  }
+  if (aptitudeRuntime.value.estimuloMuscularSkillPe) {
+    aptitudeRuntime.value.estimuloMuscularSkillPe = 0;
+    consumed = true;
+  }
+  if (sk.training === 'destreinado' && specRuntime.value.versatilidadeSuporteActive) {
+    specRuntime.value.versatilidadeSuporteActive = false;
+    consumed = true;
+  }
+  if (consumed) emitSheetUpdateDebounced();
+};
+
 // Testes de Resistência (Salvaguardas)
 const getSavingThrowBonus = (attr: AttributeName) => {
-  const score = props.sheet.attributes[attr] ?? 10;
+  const score = effectiveAttributes.value[attr] ?? 10;
   const cfg = props.sheet.savingThrows?.[attr] || { trained: false, otherBonus: 0 };
-  return calculateSavingThrowBonus(score, cfg.trained, props.sheet.progression.trainingBonus, cfg.otherBonus);
+  const extra = (Number(cfg.otherBonus) || 0) + (specRuntimeProfile.value.savingThrowBonuses[attr] || 0);
+  return calculateSavingThrowBonus(score, cfg.trained, props.sheet.progression.trainingBonus, extra);
 };
 
 const isSavingThrowTrained = (attr: AttributeName) => {
   return !!props.sheet.savingThrows?.[attr]?.trained;
 };
 
-const rollSavingThrow = (attr: AttributeName, label: string) => {
-  const bonus = getSavingThrowBonus(attr);
+const rollSavingThrow = (attr: AttributeName, label: string, bonusExtra: number = 0) => {
+  const bonus = getSavingThrowBonus(attr) + bonusExtra;
   const entry = diceRollerD20(bonus, `Salvaguarda de ${label}`, 'salvaguarda');
   rollLog.value.unshift({
     label: entry.label,
@@ -302,19 +925,26 @@ const rollSavingThrow = (attr: AttributeName, label: string) => {
 };
 
 const spellSaveDC = computed(() => {
-  let keyAttrScore = props.sheet.attributes.inteligencia;
+  const attrs = effectiveAttributes.value;
+  let keyAttrScore = attrs.inteligencia;
   const chosenKey = props.sheet.specializationChoices?.keyAttribute;
   const spec = props.sheet.build.specialization?.toLowerCase() || '';
-  if (chosenKey && props.sheet.attributes[chosenKey] !== undefined) {
-    keyAttrScore = props.sheet.attributes[chosenKey];
+  if (chosenKey && attrs[chosenKey] !== undefined) {
+    keyAttrScore = attrs[chosenKey];
   } else if (spec.includes('suporte')) {
-    keyAttrScore = Math.max(props.sheet.attributes.sabedoria, props.sheet.attributes.presenca);
+    keyAttrScore = Math.max(attrs.sabedoria, attrs.presenca);
   } else if (spec.includes('controlador')) {
-    keyAttrScore = Math.max(props.sheet.attributes.inteligencia, props.sheet.attributes.presenca);
-  } else if (props.sheet.build.isRestricted || spec.includes('lutador') || spec.includes('combate')) {
-    keyAttrScore = Math.max(props.sheet.attributes.forca, props.sheet.attributes.destreza);
+    keyAttrScore = Math.max(attrs.inteligencia, attrs.presenca);
+  } else if (spec.includes('combate')) {
+    keyAttrScore = Math.max(attrs.forca, attrs.destreza, attrs.sabedoria);
+  } else if (props.sheet.build.isRestricted || spec.includes('lutador')) {
+    keyAttrScore = Math.max(attrs.forca, attrs.destreza);
   }
-  return calculateSaveDC(keyAttrScore, props.sheet.progression.trainingBonus);
+  return calculateSaveDC(
+    keyAttrScore,
+    props.sheet.progression.trainingBonus,
+    equippedEffects.value.cdBonus + specRuntimeProfile.value.dcBonus
+  );
 });
 
 // Habilidades de Especialização
@@ -346,57 +976,633 @@ const specChoiceSummaryChips = computed(() => {
   const chips: string[] = [];
   if (ch.keyAttribute) chips.push(`Atributo-Chave: ${ch.keyAttribute.toUpperCase()}`);
   if (ch.apogeu) chips.push(`Apogeu: ${ch.apogeu}`);
+  if (ch.cursedFocus) chips.push(`Foco: ${ch.cursedFocus}`);
   if (ch.maneuvers?.length) chips.push(`Manobras: ${ch.maneuvers.join(', ')}`);
   if (ch.combatStyles?.length) chips.push(`Estilos: ${ch.combatStyles.join(', ')}`);
   if (ch.postures?.length) chips.push(`Posturas: ${ch.postures.join(', ')}`);
   if (ch.controllerImprovements?.length) chips.push(`Melhorias: ${ch.controllerImprovements.join(', ')}`);
   if (ch.advancedSupports?.length) chips.push(`Apoios: ${ch.advancedSupports.join(', ')}`);
   if (ch.heavenlyGifts?.length) chips.push(`Dádivas do Céu: ${ch.heavenlyGifts.join(', ')}`);
+  if (ch.dedicatedWeapons?.length) chips.push(`Armas Dedicadas: ${ch.dedicatedWeapons.join(', ')}`);
+  if (ch.armasEscolhidasGroup) chips.push(`Armas Escolhidas: ${ch.armasEscolhidasGroup}`);
+  if (ch.combatTechWeaponNames?.length) chips.push(`Técnicas de Combate: ${ch.combatTechWeaponNames.join(', ')}`);
+  if (ch.expandirRepertorioSkill) chips.push(`Expandir Repertório: +2 ${ch.expandirRepertorioSkill}`);
+  if (ch.taticasDefensivasElement) chips.push(`Táticas Defensivas: ${ch.taticasDefensivasElement}`);
+  if (ch.pinaculoFisicoAttrs?.length && hasSpecAb('restringido-pinaculo-fisico')) {
+    chips.push(`Pináculo Físico: ${ch.pinaculoFisicoAttrs.map(a => a.slice(0, 3).toUpperCase()).join(', ')}`);
+  }
   return chips;
 });
 
-// Jogadas de Ataque & Teste de Armas
-const rollAttack = (bonus: number, critStr: string = '20', label: string) => {
-  const entry = diceRollerAttack(bonus, critStr, label);
-  rollLog.value.unshift({
-    label: entry.label,
-    text: entry.breakdown,
-    total: entry.total,
-    isCrit: entry.isCrit
-  });
-  if (rollLog.value.length > 5) rollLog.value.pop();
+// Controles e Ações Automatizadas de Especialização em Combate
+const resistirPeChoice = ref(2);
+const compensarErroPeChoice = ref(1);
+const specAdrenalinaSplitCap = computed(() =>
+  (effectiveSpecId.value === 'restringido' || props.sheet.build.isRestricted) &&
+  props.sheet.progression.level >= 10
+    ? 8
+    : 4
+);
+
+const showSpecCombatPanel = computed(() => {
+  return (
+    effectiveSpecId.value === 'lutador' ||
+    effectiveSpecId.value === 'especialista_combate' ||
+    effectiveSpecId.value === 'especialista_tecnica' ||
+    effectiveSpecId.value === 'suporte' ||
+    effectiveSpecId.value === 'restringido' ||
+    props.sheet.build.isRestricted ||
+    hasSpecAb('lutador-ataque-inconsequente') ||
+    hasSpecAb('restringido-ataque-inconsequente')
+  );
+});
+
+const setEmpolgacao = (nextVal: number) => {
+  const min = specRuntimeProfile.value.empolgacaoStart;
+  const max = specRuntimeProfile.value.empolgacaoMax;
+  specRuntime.value.empolgacaoLevel = Math.max(min, Math.min(max, Math.floor(nextVal)));
+  emitSheetUpdateDebounced();
 };
 
+const rollTrabalhoDePes = () => {
+  if (specRuntime.value.trabalhoDePesActive) {
+    specRuntime.value.trabalhoDePesActive = false;
+    specRuntime.value.trabalhoDePesBonus = 0;
+    emitSheetUpdateDebounced();
+    return;
+  }
+  const dice = specRuntimeProfile.value.empolgacaoDice;
+  if (dice === '0') {
+    triggerActionNotice('Suba a Empolgação para o nível 2+ antes de ativar Trabalho de Pés.');
+    return;
+  }
+  if (!spendPeOrNotify(1, 'Trabalho de Pés')) return;
+  const entry = diceRollerFormula(dice, 'Trabalho de Pés (Bônus de Defesa)', 'personalizado');
+  pushLogEntry(entry);
+  specRuntime.value.trabalhoDePesActive = true;
+  specRuntime.value.trabalhoDePesBonus = entry.total;
+  emitSheetUpdateDebounced();
+};
+
+const toggleAtaqueInconsequente = () => {
+  const next = !specRuntime.value.ataqueInconsequenteActive;
+  specRuntime.value.ataqueInconsequenteActive = next;
+  if (next && hasSpecAb('restringido-ataque-inconsequente-aprimorado')) {
+    const entry = diceRollerFormula('2d6+4', 'Ataque Inconsequente Aprimorado (PV Temp)', 'personalizado');
+    pushLogEntry(entry);
+    alterTempHp(entry.total);
+  }
+  emitSheetUpdateDebounced();
+};
+
+const toggleBrutalidade = () => {
+  if (specRuntime.value.brutalidadeActive) {
+    specRuntime.value.brutalidadeActive = false;
+    specRuntime.value.brutalidadeSanguinariaStacks = 0;
+    emitSheetUpdateDebounced();
+    return;
+  }
+  const extraTiers = Math.max(0, Number(specRuntime.value.brutalidadeExtraTiers) || 0);
+  const cost = 2 + extraTiers * 2;
+  if (!spendPeOrNotify(cost, 'Brutalidade')) return;
+  specRuntime.value.brutalidadeActive = true;
+  pushLogEntry({
+    label: 'Lutador: Brutalidade',
+    breakdown: `Ativada (-${cost} PE · +${2 + extraTiers} Atq / +${(hasSpecAb('lutador-brutalidade-aprimorada') ? 4 : 2) + extraTiers * (hasSpecAb('lutador-brutalidade-aprimorada') ? 2 : 1)} Dano)`,
+    total: cost
+  });
+  emitSheetUpdateDebounced();
+};
+
+const usePuxarUmAr = () => {
+  const maxUses = props.sheet.progression.trainingBonus || 2;
+  const used = specRuntime.value.puxarUmArUsed || 0;
+  if (used >= maxUses) {
+    triggerActionNotice(`Puxar um Ar sem usos (${used}/${maxUses}). Faça um descanso para restaurar.`);
+    return;
+  }
+  const diceExpr = unarmedProfile.value.effectiveDamageDice;
+  const dmgB = unarmedDamageBonus.value;
+  const formula = dmgB !== 0 ? `${diceExpr}${dmgB > 0 ? `+${dmgB}` : dmgB}` : diceExpr;
+  const entry = diceRollerFormula(formula, `Puxar um Ar (Cura ${used + 1}/${maxUses})`, 'personalizado');
+  pushLogEntry(entry);
+  specRuntime.value.puxarUmArUsed = used + 1;
+  alterHp(Math.max(1, entry.total));
+};
+
+const useSobrevivente = () => {
+  const lvl = props.sheet.progression.level;
+  const diceCount = 1 + (lvl >= 8 ? 1 : 0) + (lvl >= 12 ? 1 : 0) + (lvl >= 16 ? 1 : 0) + (lvl >= 20 ? 1 : 0);
+  const modCon = calculateModifier(effectiveAttributes.value.constituicao);
+  const formula = modCon !== 0 ? `${diceCount}d6${modCon > 0 ? `+${modCon}` : modCon}` : `${diceCount}d6`;
+  const entry = diceRollerFormula(formula, 'Sobrevivente (Regeneração)', 'personalizado');
+  pushLogEntry(entry);
+  alterHp(Math.max(1, entry.total));
+};
+
+const useEliminarEContinuar = () => {
+  const lvl = props.sheet.progression.level;
+  const dice = lvl >= 20 ? '4d12' : lvl >= 16 ? '4d8' : lvl >= 12 ? '4d6' : lvl >= 8 ? '3d6' : '2d6';
+  const keyMod = Math.max(
+    calculateModifier(effectiveAttributes.value.forca),
+    calculateModifier(effectiveAttributes.value.destreza)
+  );
+  const flat = lvl + keyMod;
+  const entry = diceRollerFormula(`${dice}+${flat}`, 'Eliminar e Continuar (PV Temp)', 'personalizado');
+  pushLogEntry(entry);
+  alterTempHp(Math.max(1, entry.total));
+};
+
+const useApararProjeteis = () => {
+  if (!spendPeOrNotify(1, 'Aparar Projéteis')) return;
+  const lvl = props.sheet.progression.level;
+  const bt = props.sheet.progression.trainingBonus || 2;
+  const keyMod = Math.max(
+    calculateModifier(effectiveAttributes.value.forca),
+    calculateModifier(effectiveAttributes.value.destreza)
+  );
+  const formula = hasSpecAb('lutador-devolver-projeteis')
+    ? `3d10+${lvl}`
+    : `2d6+${keyMod + bt}`;
+  const entry = diceRollerFormula(formula, 'Aparar Projéteis (Redução)', 'personalizado');
+  pushLogEntry(entry);
+};
+
+const useResistir = (attr: 'constituicao' | 'destreza', label: string) => {
+  const pe = Math.max(1, Math.min(2, Math.floor(resistirPeChoice.value) || 1));
+  if (!spendPeOrNotify(pe, `Resistir (${label})`)) return;
+  rollSavingThrow(attr, `${label} (+${pe * 2} Resistir)`, pe * 2);
+};
+
+const togglePosture = (postureName: string) => {
+  const maxPostures = hasSpecAb('especialista_combate-mestre-da-postura') ? 2 : 1;
+  const current = [...(specRuntime.value.activePostures || [])];
+  const idx = current.indexOf(postureName);
+  if (idx >= 0) {
+    current.splice(idx, 1);
+  } else {
+    if (current.length >= maxPostures) current.shift();
+    current.push(postureName);
+  }
+  specRuntime.value.activePostures = current;
+  emitSheetUpdateDebounced();
+};
+
+const useRevigorar = () => {
+  const maxUses = props.sheet.progression.trainingBonus || 2;
+  const used = specRuntime.value.revigorarUsed || 0;
+  if (used >= maxUses) {
+    triggerActionNotice(`Revigorar sem usos (${used}/${maxUses}). Faça um descanso para restaurar.`);
+    return;
+  }
+  const lvl = props.sheet.progression.level;
+  const diceCount = 1 + Math.floor(Math.max(0, lvl - 2) / 4);
+  const modCon = calculateModifier(effectiveAttributes.value.constituicao);
+  const bt = props.sheet.progression.trainingBonus || 2;
+  const flat = modCon * 2 + bt;
+  const formula = flat !== 0 ? `${diceCount}d10${flat > 0 ? `+${flat}` : flat}` : `${diceCount}d10`;
+  const entry = diceRollerFormula(formula, `Revigorar (Cura ${used + 1}/${maxUses})`, 'personalizado');
+  pushLogEntry(entry);
+  specRuntime.value.revigorarUsed = used + 1;
+  alterHp(Math.max(1, entry.total));
+};
+
+const useCompensarErro = () => {
+  const bt = props.sheet.progression.trainingBonus || 2;
+  const pe = Math.max(1, Math.min(bt, Math.floor(compensarErroPeChoice.value) || 1));
+  if (!spendPeOrNotify(pe, 'Compensar Erro')) return;
+  const attrs = effectiveAttributes.value;
+  const mod = Math.max(
+    calculateModifier(attrs.forca),
+    calculateModifier(attrs.destreza),
+    calculateModifier(attrs.sabedoria)
+  );
+  const formula = mod !== 0 ? `${pe}d10${mod > 0 ? `+${mod}` : mod}` : `${pe}d10`;
+  const entry = diceRollerFormula(formula, `Compensar Erro (-${pe} PE · Energético)`, 'dano');
+  pushLogEntry(entry);
+};
+
+const rollEconomiaRest = (restKind: 'curto' | 'longo') => {
+  const lvl = props.sheet.progression.level;
+  const adv = hasSpecAb('especialista_tecnica-economia-de-energia-avancada');
+  const count = 1 + Math.floor(lvl / 5);
+  const sides = restKind === 'curto' ? (adv ? 6 : 4) : (adv ? 8 : 6);
+  const entry = diceRollerFormula(`${count}d${sides}`, `Economia de Energia (Descanso ${restKind === 'curto' ? 'Curto' : 'Longo'})`, 'personalizado');
+  pushLogEntry(entry);
+  specRuntime.value.economiaDeEnergiaReserve = entry.total;
+  emitSheetUpdateDebounced();
+};
+
+const claimEconomiaReserve = () => {
+  const res = specRuntime.value.economiaDeEnergiaReserve || 0;
+  if (res <= 0) return;
+  specRuntime.value.economiaDeEnergiaReserve = 0;
+  alterPe(res);
+  pushLogEntry({
+    label: 'Economia de Energia Resgatada',
+    breakdown: `+${res} PE adicionados ao estoque atual`,
+    total: res
+  });
+};
+
+const useAteUltimaGota = () => {
+  if ((specRuntime.value.ateUltimaGotaUsed || 0) >= 1) {
+    triggerActionNotice('Até a Última Gota já foi usada desde o último Descanso Longo.');
+    return;
+  }
+  if (currentPe.value >= props.sheet.status.maxPe / 2) {
+    triggerActionNotice('Disponível apenas com menos da metade do PE máximo.');
+    return;
+  }
+  const lvl = props.sheet.progression.level;
+  const count = 1 + Math.floor(lvl / 5);
+  const mod = Math.max(
+    calculateModifier(effectiveAttributes.value.inteligencia),
+    calculateModifier(effectiveAttributes.value.sabedoria)
+  );
+  const formula = mod !== 0 ? `${count}d4${mod > 0 ? `+${mod}` : mod}` : `${count}d4`;
+  const entry = diceRollerFormula(formula, 'Até a Última Gota (+PE · +1 Exaustão)', 'personalizado');
+  pushLogEntry(entry);
+  specRuntime.value.ateUltimaGotaUsed = 1;
+  alterPe(Math.max(1, entry.total));
+};
+
+const useSacrificioPelaEnergia = () => {
+  if (currentHp.value <= 6) {
+    triggerActionNotice('PV insuficientes para sacrificar 6 de vida com segurança.');
+    return;
+  }
+  alterHp(-6);
+  alterPe(2);
+  pushLogEntry({
+    label: 'Sacrifício pela Energia',
+    breakdown: '-6 PV → +2 PE',
+    total: 2
+  });
+};
+
+const useSuporteEmCombate = () => {
+  const maxUses = specRuntimeProfile.value.suporteHealMaxUses;
+  const used = specRuntime.value.suporteEmCombateUsed || 0;
+  if (used >= maxUses) {
+    triggerActionNotice(`Suporte em Combate sem usos (${used}/${maxUses}).`);
+    return;
+  }
+  const formula = specRuntimeProfile.value.suporteHealFormula;
+  const useMax = Boolean(specRuntime.value.medicinaInfalivelMaximizeNext);
+  if (useMax) {
+    const m = formula.match(/^(\d+)d(\d+)([+-]\d+)?$/);
+    const total = m ? parseInt(m[1], 10) * parseInt(m[2], 10) + (m[3] ? parseInt(m[3], 10) : 0) : 10;
+    specRuntime.value.medicinaInfalivelMaximizeNext = false;
+    specRuntime.value.medicinaInfalivelUsed = (specRuntime.value.medicinaInfalivelUsed || 0) + 1;
+    pushLogEntry({
+      label: `Suporte em Combate (Medicina Infalível · ${used + 1}/${maxUses})`,
+      breakdown: `Maximizado (${formula}) = ${total} de cura`,
+      total
+    });
+  } else {
+    const entry = diceRollerFormula(formula, `Suporte em Combate (${used + 1}/${maxUses})`, 'personalizado');
+    pushLogEntry(entry);
+  }
+  specRuntime.value.suporteEmCombateUsed = used + 1;
+  emitSheetUpdateDebounced();
+};
+
+const useNecessidadeDeContinuar = () => {
+  const used = specRuntime.value.necessidadeDeContinuarUsed || 0;
+  if (used >= 4) {
+    triggerActionNotice('Necessidade de Continuar já atingiu 4/4 usos na cena.');
+    return;
+  }
+  const med = props.sheet.skills.find(s => s.name === 'Medicina');
+  const medBonus = med ? getSkillBonus(med) : calculateModifier(effectiveAttributes.value.sabedoria);
+  const supMod = Math.max(
+    calculateModifier(effectiveAttributes.value.presenca),
+    calculateModifier(effectiveAttributes.value.sabedoria)
+  );
+  const gain = Math.max(1, medBonus + supMod);
+  specRuntime.value.necessidadeDeContinuarUsed = used + 1;
+  alterTempHp(gain);
+  pushLogEntry({
+    label: `Necessidade de Continuar (${used + 1}/4)`,
+    breakdown: `+${gain} PV Temporários (Medicina ${medBonus} + Mod ${supMod})`,
+    total: gain
+  });
+};
+
+const toggleVersatilidadeSuporte = () => {
+  if (specRuntime.value.versatilidadeSuporteActive) {
+    specRuntime.value.versatilidadeSuporteActive = false;
+    emitSheetUpdateDebounced();
+    return;
+  }
+  if (!spendPeOrNotify(1, 'Versatilidade')) return;
+  specRuntime.value.versatilidadeSuporteActive = true;
+  specRuntime.value.versatilidadeSuporteUsed = (specRuntime.value.versatilidadeSuporteUsed || 0) + 1;
+  emitSheetUpdateDebounced();
+};
+
+const toggleSurtoAdrenalina = () => {
+  if (specRuntime.value.surtoAdrenalinaActive) {
+    specRuntime.value.surtoAdrenalinaActive = false;
+    emitSheetUpdateDebounced();
+    return;
+  }
+  let cost = 3;
+  if (hasSpecAb('restringido-adrenalina-absoluta') && specRuntime.value.adrenalinaAbsolutaActive) cost += 1;
+  if (hasSpecAb('restringido-adrenalina-intensificadora') && specRuntime.value.adrenalinaIntensificadoraActive) cost += 2;
+  if (!spendPeOrNotify(cost, 'Surto de Adrenalina')) return;
+  specRuntime.value.surtoAdrenalinaActive = true;
+  pushLogEntry({
+    label: 'Restringido: Surto de Adrenalina',
+    breakdown: `Ativado (-${cost} Estamina)`,
+    total: cost
+  });
+  emitSheetUpdateDebounced();
+};
+
+const useCorpoDeAcoRegen = () => {
+  const lvl = props.sheet.progression.level;
+  const cost = lvl >= 15 ? 4 : lvl >= 10 ? 3 : 2;
+  if (!spendPeOrNotify(cost, 'Corpo de Aço (Regeneração)')) return;
+  const diceCount = lvl >= 15 ? 4 : lvl >= 10 ? 3 : 2;
+  const modCon = calculateModifier(effectiveAttributes.value.constituicao);
+  const formula = modCon !== 0 ? `${diceCount}d8${modCon > 0 ? `+${modCon}` : modCon}` : `${diceCount}d8`;
+  const entry = diceRollerFormula(formula, `Corpo de Aço (-${cost} Estamina)`, 'personalizado');
+  pushLogEntry(entry);
+  alterHp(Math.max(1, entry.total));
+};
+
+const useAindaDePe = () => {
+  if ((specRuntime.value.aindaDePeUsed || 0) >= 1) {
+    triggerActionNotice('Ainda de Pé já foi usado desde o último descanso.');
+    return;
+  }
+  const lvl = props.sheet.progression.level;
+  const diceCount = 3 + (lvl >= 12 ? 1 : 0) + (lvl >= 16 ? 1 : 0) + (lvl >= 20 ? 1 : 0);
+  const entry = diceRollerFormula(`${diceCount}d10+${lvl}`, 'Ainda de Pé (Resistência Mortal)', 'personalizado');
+  pushLogEntry(entry);
+  specRuntime.value.aindaDePeUsed = 1;
+  alterHp(Math.max(1, entry.total));
+};
+
+// Jogadas de Ataque & Teste de Armas
+const unarmedWeaponStub = computed<Weapon>(() => {
+  const useDes =
+    specRuntimeProfile.value.unarmedCanUseDes &&
+    !!props.sheet.specializationChoices?.corpoTreinadoUseDes;
+  const attr: AttributeName = useDes ? 'destreza' : 'forca';
+  return {
+    id: 'unarmed-base',
+    name: 'Golpe Desarmado',
+    category: 'Desarmado',
+    attackAttribute: attr,
+    isTrained: true,
+    damageDice: specRuntimeProfile.value.unarmedBaseDice,
+    damageType: 'Impacto',
+    damageAttribute: attr,
+    critical: '20/x2',
+    range: 'Corpo a corpo (1,5m)'
+  };
+});
+
+const mysticAttackProfile = computed(() =>
+  resolveTechniqueCombatProfile(
+    { damageDice: '1d1', damageType: 'Energético' },
+    aptitudeLiveContext.value,
+    aptitudeRuntime.value,
+    props.sheet.build.isRestricted
+  )
+);
+
+const mysticAttackBonus = computed(() =>
+  calculateModifier(effectiveAttributes.value.inteligencia) +
+  props.sheet.progression.trainingBonus +
+  mysticAttackProfile.value.attackBonusDelta +
+  specRuntimeProfile.value.spellAttackBonus
+);
+
+const getWeaponProfile = (weapon: Weapon) => {
+  const aptProf = resolveWeaponCombatProfile(
+    weapon,
+    aptitudeLiveContext.value,
+    aptitudeRuntime.value,
+    props.sheet.build.isRestricted
+  );
+  const specWep = resolveSpecWeaponProfile(
+    weapon,
+    specLiveContext.value,
+    specRuntime.value,
+    specRuntimeProfile.value
+  );
+  return {
+    ...aptProf,
+    specWep,
+    effectiveDamageDice: specWep.effectiveDamageDice,
+    extraAttackDice: specWep.extraAttackDice,
+    extraDice: [...specWep.extraDice, ...aptProf.extraDice],
+    attackBonusDelta: aptProf.attackBonusDelta + specWep.attackBonusDelta,
+    flatDamageDelta: aptProf.flatDamageDelta + specWep.flatDamageDelta,
+    effectiveCritical: adjustCriticalString(weapon.critical, specWep.critMarginReduction),
+    extraCritDiceCount: specWep.extraCritDiceCount,
+    advantageMode: specWep.advantageMode,
+    activeChips: [
+      ...specWep.activeChips.map(c => ({ key: c.id, label: c.label })),
+      ...aptProf.activeChips.map(c => ({ key: c.aptitudeId, label: c.label }))
+    ]
+  };
+};
+
+const unarmedProfile = computed(() => getWeaponProfile(unarmedWeaponStub.value));
+
 const getWeaponAttackBonus = (weapon: Weapon) => {
-  return calculateWeaponAttackBonus(weapon, props.sheet.attributes, props.sheet.progression.trainingBonus);
+  const prof = getWeaponProfile(weapon);
+  const effectiveWp: Weapon = {
+    ...weapon,
+    attackAttribute: prof.specWep.effectiveAttackAttr || weapon.attackAttribute,
+    isTrained: prof.specWep.countsAsTrained || weapon.isTrained
+  };
+  return (
+    calculateWeaponAttackBonus(
+      effectiveWp,
+      effectiveAttributes.value,
+      props.sheet.progression.trainingBonus
+    ) + prof.attackBonusDelta
+  );
 };
 
 const getWeaponDamageBonus = (weapon: Weapon) => {
-  return calculateWeaponDamageBonus(weapon, props.sheet.attributes);
+  const prof = getWeaponProfile(weapon);
+  const effectiveWp: Weapon = {
+    ...weapon,
+    damageAttribute: prof.specWep.removeDamageAttrMod
+      ? 'nenhum'
+      : (prof.specWep.effectiveDamageAttr || weapon.damageAttribute)
+  };
+  return (
+    calculateWeaponDamageBonus(effectiveWp, effectiveAttributes.value) +
+    prof.flatDamageDelta
+  );
+};
+
+const getWeaponDamageDiceFormula = (weapon: Weapon) => {
+  const prof = getWeaponProfile(weapon);
+  return prof.extraDice.length > 0
+    ? `${prof.effectiveDamageDice}+${prof.extraDice.join('+')}`
+    : prof.effectiveDamageDice;
+};
+
+const unarmedAttackBonus = computed(() => getWeaponAttackBonus(unarmedWeaponStub.value));
+const unarmedDamageBonus = computed(() => getWeaponDamageBonus(unarmedWeaponStub.value));
+
+const handleAttackRollOutcome = (
+  entry: ReturnType<typeof diceRollerAttack>,
+  profile: {
+    kokusenMargin: number | null;
+    consumesGolpeComAura: boolean;
+    imbuedCdBonus: number;
+    specWep?: { consumesAjuste: boolean };
+  }
+) => {
+  pushLogEntry(entry);
+  let dirty = false;
+
+  const naturalD20 = entry.rolls.find(r => !r.ignored)?.value ?? 0;
+  if (profile.kokusenMargin !== null && naturalD20 >= profile.kokusenMargin) {
+    const nextStacks = Math.min(
+      maxKokusenStacks.value,
+      (aptitudeRuntime.value.conscienciaAbsolutaStacks || 0) + 1
+    );
+    aptitudeRuntime.value.conscienciaAbsolutaStacks = nextStacks;
+    if (hasAptitude('abencoado-pelas-faiscas-negras')) {
+      aptitudeRuntime.value.posKokusenCenaActive = true;
+    }
+    dirty = true;
+    triggerActionNotice(`⚡ KOKUSEN (RAIO NEGRO) no d20 (${naturalD20})! Role o dano com o botão ⚡ Kokusen (1,5×)!`);
+  }
+
+  if (profile.consumesGolpeComAura) {
+    triggerActionNotice(`Golpe com Aura pronto: se acertar, alvo faz TR contra CD ${spellSaveDC.value + profile.imbuedCdBonus}!`);
+  }
+
+  if (dirty) emitSheetUpdateDebounced();
+};
+
+const consumePostDamageBuffs = (profile: {
+  consumesCanalizar: boolean;
+  consumesCanalizarEr: boolean;
+  consumesAbsorcao: boolean;
+  consumesGolpeComAura: boolean;
+  specWep?: {
+    consumesInconsequente: boolean;
+    consumesAtaqueConcentrado: boolean;
+    consumesAtaqueFurtivo: boolean;
+    consumesAjuste: boolean;
+  };
+}) => {
+  let dirty = false;
+  if (profile.consumesCanalizar) {
+    aptitudeRuntime.value.canalizarPeSpent = 0;
+    dirty = true;
+  }
+  if (profile.consumesCanalizarEr) {
+    aptitudeRuntime.value.canalizarEnergiaReversaPerSpent = 0;
+    dirty = true;
+  }
+  if (profile.consumesAbsorcao) {
+    aptitudeRuntime.value.absorcaoElementalElement = undefined;
+    dirty = true;
+  }
+  if (profile.consumesGolpeComAura) {
+    aptitudeRuntime.value.golpeComAuraArmed = false;
+    dirty = true;
+  }
+  if (profile.specWep?.consumesInconsequente) {
+    specRuntime.value.ataqueInconsequenteActive = false;
+    dirty = true;
+  }
+  if (profile.specWep?.consumesAtaqueConcentrado) {
+    specRuntime.value.ataqueConcentradoActive = false;
+    dirty = true;
+  }
+  if (profile.specWep?.consumesAtaqueFurtivo) {
+    specRuntime.value.ataqueFurtivoActive = false;
+    dirty = true;
+  }
+  if (profile.specWep?.consumesAjuste) {
+    specRuntime.value.ajusteActive = false;
+    dirty = true;
+  }
+  if (dirty) emitSheetUpdateDebounced();
+};
+
+const rollAttack = (bonus: number, critStr: string = '20', label: string) => {
+  const entry = diceRollerAttack(bonus, critStr, label);
+  handleAttackRollOutcome(entry, {
+    kokusenMargin: null,
+    consumesGolpeComAura: false,
+    imbuedCdBonus: 0
+  });
+};
+
+const rollUnarmedAttack = () => {
+  const profile = unarmedProfile.value;
+  const entry = diceRollerAttack(unarmedAttackBonus.value, profile.effectiveCritical, 'Golpe Desarmado', {
+    advantageMode: profile.advantageMode,
+    extraAttackDice: profile.extraAttackDice
+  });
+  handleAttackRollOutcome(entry, profile);
+};
+
+const rollUnarmedDamage = (isCritRoll: boolean = false, isKokusenRoll: boolean = false) => {
+  const profile = unarmedProfile.value;
+  const diceExpr = getWeaponDamageDiceFormula(unarmedWeaponStub.value);
+  const entry = diceRollerDamage(
+    diceExpr,
+    unarmedDamageBonus.value,
+    profile.damageTypeNote,
+    'Golpe Desarmado',
+    isCritRoll,
+    { isKokusen: isKokusenRoll, extraCritDiceCount: profile.extraCritDiceCount }
+  );
+  pushLogEntry(entry);
+  consumePostDamageBuffs(profile);
 };
 
 const rollWeaponAttack = (weapon: Weapon) => {
+  const profile = getWeaponProfile(weapon);
   const bonus = getWeaponAttackBonus(weapon);
-  rollAttack(bonus, weapon.critical || '20/x2', weapon.name);
+  const entry = diceRollerAttack(bonus, profile.effectiveCritical, weapon.name, {
+    advantageMode: profile.advantageMode,
+    extraAttackDice: profile.extraAttackDice
+  });
+  handleAttackRollOutcome(entry, profile);
 };
 
-const rollWeaponDamage = (weapon: Weapon, isCritRoll: boolean = false) => {
+const rollWeaponDamage = (weapon: Weapon, isCritRoll: boolean = false, isKokusenRoll: boolean = false) => {
+  const profile = getWeaponProfile(weapon);
   const bonus = getWeaponDamageBonus(weapon);
-  const entry = diceRollerDamage(weapon.damageDice, bonus, weapon.damageType, weapon.name, isCritRoll);
-  rollLog.value.unshift({
-    label: entry.label,
-    text: entry.breakdown,
-    total: entry.total,
-    isCrit: entry.isCrit
-  });
-  if (rollLog.value.length > 5) rollLog.value.pop();
+  const diceExpr = getWeaponDamageDiceFormula(weapon);
+  const entry = diceRollerDamage(
+    diceExpr,
+    bonus,
+    profile.damageTypeNote,
+    weapon.name,
+    isCritRoll,
+    { isKokusen: isKokusenRoll, extraCritDiceCount: profile.extraCritDiceCount }
+  );
+  pushLogEntry(entry);
+  consumePostDamageBuffs(profile);
 };
 
 // Inventário computado e ações interativas na Ficha
 const physicalWeapons = computed(() => localWeapons.value.filter(isPhysicalWeapon));
 const usedSpaces = computed(() => calculateUsedSpaces(localWeapons.value, localInventory.value));
 const carryLimit = computed(() =>
-  calculateCarryLimit(props.sheet.attributes.forca, props.sheet.inventoryCapacityBonus || 0)
+  calculateCarryLimit(
+    effectiveAttributes.value.forca,
+    (props.sheet.inventoryCapacityBonus || 0) + specRuntimeProfile.value.inventoryCapacityBonus
+  )
 );
 const overloadState = computed(() => getOverloadState(usedSpaces.value, carryLimit.value));
 const equippedEffects = computed(() => calculateEquippedEffects(localInventory.value));
@@ -685,12 +1891,17 @@ const emitSheetUpdateDebounced = debounce(() => {
   emit('update-sheet', {
     ...props.sheet,
     aptitudes: { ...aptitudes.value },
+    selectedAptitudes: localSelectedAptitudes.value,
+    techniques: localTechniques.value,
+    aptitudeRuntime: { ...aptitudeRuntime.value },
+    specRuntime: { ...specRuntime.value },
     weapons: localWeapons.value,
     inventory: localInventory.value,
     status: {
       ...props.sheet.status,
       currentHp: Math.min(currentHp.value, updatedMaxHp),
       maxHp: updatedMaxHp,
+      tempHp: tempHp.value,
       soulIntegrity: updatedMaxHp,
       currentPe: currentPe.value,
       defense: updatedDefense,
@@ -767,19 +1978,19 @@ const emitSheetUpdateDebounced = debounce(() => {
         </div>
         <div class="kpi-box">
           <span class="kpi-label">Defesa</span>
-          <span class="kpi-val">{{ sheet.status.defense }}</span>
+          <span class="kpi-val">{{ totalDisplayDefense }}</span>
         </div>
         <div class="kpi-box">
           <span class="kpi-label">Deslocamento</span>
-          <span class="kpi-val">{{ sheet.status.movement }}m</span>
+          <span class="kpi-val">{{ totalDisplayMovement }}m</span>
         </div>
         <div class="kpi-box">
           <span class="kpi-label">Atenção</span>
-          <span class="kpi-val">{{ sheet.status.attention || 10 }}</span>
+          <span class="kpi-val">{{ totalDisplayAttention }}</span>
         </div>
         <div class="kpi-box">
           <span class="kpi-label">Iniciativa</span>
-          <span class="kpi-val">{{ calculateModifier(sheet.attributes.destreza) >= 0 ? `+${calculateModifier(sheet.attributes.destreza)}` : calculateModifier(sheet.attributes.destreza) }}</span>
+          <span class="kpi-val">{{ totalDisplayInitiative >= 0 ? `+${totalDisplayInitiative}` : totalDisplayInitiative }}</span>
         </div>
       </div>
     </header>
@@ -805,7 +2016,10 @@ const emitSheetUpdateDebounced = debounce(() => {
         <div class="vital-meta-row">
           <div>
             <span class="vital-title text-red">PONTOS DE VIDA (PV)</span>
-            <span class="vital-numbers">{{ currentHp }} / {{ sheet.status.maxHp }}</span>
+            <span class="vital-numbers">
+              {{ currentHp }} / {{ sheet.status.maxHp }}
+              <span v-if="tempHp > 0" class="temp-hp-pill">+{{ tempHp }} Temp</span>
+            </span>
           </div>
           <div class="vital-buttons">
             <button type="button" class="btn-vital-action" @click="alterHp(-5)">-5</button>
@@ -819,6 +2033,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             class="fill-bar fill-red" 
             :style="{ width: `${Math.min(100, (currentHp / sheet.status.maxHp) * 100)}%` }"
           ></div>
+        </div>
+        <div class="temp-hp-row">
+          <span class="temp-hp-lbl">PV Temporários: <strong>{{ tempHp }}</strong></span>
+          <div class="vital-buttons">
+            <button type="button" class="btn-vital-action btn-vital-mini" @click="alterTempHp(-1)">-1</button>
+            <button type="button" class="btn-vital-action btn-vital-mini" @click="alterTempHp(1)">+1</button>
+            <button type="button" class="btn-vital-action btn-vital-mini" @click="alterTempHp(5)">+5</button>
+            <button v-if="tempHp > 0" type="button" class="btn-vital-action btn-vital-mini" @click="resetTempHp">Zerar</button>
+          </div>
         </div>
       </div>
 
@@ -846,6 +2069,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             :style="{ width: `${sheet.status.maxPe > 0 ? Math.min(100, (currentPe / sheet.status.maxPe) * 100) : 0}%` }"
           ></div>
         </div>
+        <div v-if="defensiveSummary.notes.length > 0 || specRuntimeProfile.defense.rdNotes.length > 0 || totalDisplayRd > 0" class="rd-summary-row">
+          <span v-if="totalDisplayRd > 0" class="rd-chip">RD Geral: {{ totalDisplayRd }}</span>
+          <span v-for="(note, idx) in defensiveSummary.notes" :key="`apt-rd-${idx}`" class="rd-chip rd-chip-apt">
+            🛡️ {{ note }}
+          </span>
+          <span v-for="(note, idx) in specRuntimeProfile.defense.rdNotes" :key="`spec-rd-${idx}`" class="rd-chip rd-chip-spec">
+            ⚔️ {{ note }}
+          </span>
+        </div>
       </div>
     </div>
 
@@ -854,7 +2086,7 @@ const emitSheetUpdateDebounced = debounce(() => {
       <div 
         class="attr-card-roll" 
         title="Clique para rolar teste de FORÇA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(sheet.attributes.forca), `Teste de FORÇA`, 'atributo')"
+        @click="rollD20(calculateModifier(effectiveAttributes.forca), `Teste de FORÇA`, 'atributo')"
       >
         <div class="attr-header-row">
           <span class="attr-abbr">FOR</span>
@@ -863,14 +2095,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(sheet.attributes.forca) >= 0 ? `+${calculateModifier(sheet.attributes.forca)}` : calculateModifier(sheet.attributes.forca) }}</span>
-        <span class="attr-raw">Valor: {{ sheet.attributes.forca }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes.forca) >= 0 ? `+${calculateModifier(effectiveAttributes.forca)}` : calculateModifier(effectiveAttributes.forca) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes.forca }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes.forca" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.forca }}</span>
       </div>
 
       <div 
         class="attr-card-roll" 
         title="Clique para rolar teste de DESTREZA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(sheet.attributes.destreza), `Teste de DESTREZA`, 'atributo')"
+        @click="rollD20(calculateModifier(effectiveAttributes.destreza), `Teste de DESTREZA`, 'atributo')"
       >
         <div class="attr-header-row">
           <span class="attr-abbr">DES</span>
@@ -879,14 +2112,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(sheet.attributes.destreza) >= 0 ? `+${calculateModifier(sheet.attributes.destreza)}` : calculateModifier(sheet.attributes.destreza) }}</span>
-        <span class="attr-raw">Valor: {{ sheet.attributes.destreza }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes.destreza) >= 0 ? `+${calculateModifier(effectiveAttributes.destreza)}` : calculateModifier(effectiveAttributes.destreza) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes.destreza }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes.destreza" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.destreza }}</span>
       </div>
 
       <div 
         class="attr-card-roll" 
         title="Clique para rolar teste de CONSTITUIÇÃO (1d20 + modificador)"
-        @click="rollD20(calculateModifier(sheet.attributes.constituicao), `Teste de CONSTITUIÇÃO`, 'atributo')"
+        @click="rollD20(calculateModifier(effectiveAttributes.constituicao), `Teste de CONSTITUIÇÃO`, 'atributo')"
       >
         <div class="attr-header-row">
           <span class="attr-abbr">CON</span>
@@ -895,14 +2129,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(sheet.attributes.constituicao) >= 0 ? `+${calculateModifier(sheet.attributes.constituicao)}` : calculateModifier(sheet.attributes.constituicao) }}</span>
-        <span class="attr-raw">Valor: {{ sheet.attributes.constituicao }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes.constituicao) >= 0 ? `+${calculateModifier(effectiveAttributes.constituicao)}` : calculateModifier(effectiveAttributes.constituicao) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes.constituicao }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes.constituicao" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.constituicao }}</span>
       </div>
 
       <div 
         class="attr-card-roll" 
         title="Clique para rolar teste de INTELIGÊNCIA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(sheet.attributes.inteligencia), `Teste de INTELIGÊNCIA`, 'atributo')"
+        @click="rollD20(calculateModifier(effectiveAttributes.inteligencia), `Teste de INTELIGÊNCIA`, 'atributo')"
       >
         <div class="attr-header-row">
           <span class="attr-abbr">INT</span>
@@ -911,14 +2146,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(sheet.attributes.inteligencia) >= 0 ? `+${calculateModifier(sheet.attributes.inteligencia)}` : calculateModifier(sheet.attributes.inteligencia) }}</span>
-        <span class="attr-raw">Valor: {{ sheet.attributes.inteligencia }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes.inteligencia) >= 0 ? `+${calculateModifier(effectiveAttributes.inteligencia)}` : calculateModifier(effectiveAttributes.inteligencia) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes.inteligencia }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes.inteligencia" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.inteligencia }}</span>
       </div>
 
       <div 
         class="attr-card-roll" 
         title="Clique para rolar teste de SABEDORIA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(sheet.attributes.sabedoria), `Teste de SABEDORIA`, 'atributo')"
+        @click="rollD20(calculateModifier(effectiveAttributes.sabedoria), `Teste de SABEDORIA`, 'atributo')"
       >
         <div class="attr-header-row">
           <span class="attr-abbr">SAB</span>
@@ -927,14 +2163,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(sheet.attributes.sabedoria) >= 0 ? `+${calculateModifier(sheet.attributes.sabedoria)}` : calculateModifier(sheet.attributes.sabedoria) }}</span>
-        <span class="attr-raw">Valor: {{ sheet.attributes.sabedoria }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes.sabedoria) >= 0 ? `+${calculateModifier(effectiveAttributes.sabedoria)}` : calculateModifier(effectiveAttributes.sabedoria) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes.sabedoria }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes.sabedoria" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.sabedoria }}</span>
       </div>
 
       <div 
         class="attr-card-roll" 
         title="Clique para rolar teste de PRESENÇA (1d20 + modificador)"
-        @click="rollD20(calculateModifier(sheet.attributes.presenca), `Teste de PRESENÇA`, 'atributo')"
+        @click="rollD20(calculateModifier(effectiveAttributes.presenca), `Teste de PRESENÇA`, 'atributo')"
       >
         <div class="attr-header-row">
           <span class="attr-abbr">PRE</span>
@@ -943,8 +2180,9 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="12 2 12 22" />
           </svg>
         </div>
-        <span class="attr-score">{{ calculateModifier(sheet.attributes.presenca) >= 0 ? `+${calculateModifier(sheet.attributes.presenca)}` : calculateModifier(sheet.attributes.presenca) }}</span>
-        <span class="attr-raw">Valor: {{ sheet.attributes.presenca }}</span>
+        <span class="attr-score">{{ calculateModifier(effectiveAttributes.presenca) >= 0 ? `+${calculateModifier(effectiveAttributes.presenca)}` : calculateModifier(effectiveAttributes.presenca) }}</span>
+        <span class="attr-raw">Valor: {{ effectiveAttributes.presenca }}</span>
+        <span v-if="specRuntimeProfile.attributeBonusNotes.presenca" class="attr-spec-note">{{ specRuntimeProfile.attributeBonusNotes.presenca }}</span>
       </div>
     </div>
 
@@ -1201,7 +2439,12 @@ const emitSheetUpdateDebounced = debounce(() => {
                 <span class="sa-sigla-chip">{{ APTITUDE_SIGLA_BY_KEY[apt.key] }}</span>
                 <span class="sa-name">{{ apt.name }}</span>
               </div>
-              <span class="sa-badge">Nível {{ aptitudes[apt.key] }} / 5</span>
+              <span class="sa-badge">
+                Nível {{ aptitudes[apt.key] }} / 5
+                <span v-if="specRuntimeProfile.aptitudeLevelBonuses[apt.key] > 0" class="sa-spec-bonus">
+                  +{{ specRuntimeProfile.aptitudeLevelBonuses[apt.key] }} Espec.
+                </span>
+              </span>
             </div>
             <p class="sa-desc">{{ apt.description }}</p>
             <div class="sa-pips">
@@ -1230,12 +2473,15 @@ const emitSheetUpdateDebounced = debounce(() => {
           <div v-for="tech in sheet.techniques" :key="tech.id" class="quick-tech-card">
             <div class="qt-header">
               <span class="qt-name">{{ tech.name }}</span>
-              <span class="qt-cost">{{ tech.peCost }} PE</span>
+              <span class="qt-cost">
+                {{ getTechniqueProfile(tech).effectivePeCost }} PE
+                <template v-if="getTechniqueProfile(tech).dcDelta > 0"> · +{{ getTechniqueProfile(tech).dcDelta }} CD</template>
+              </span>
             </div>
             <p class="qt-desc">{{ tech.description }}</p>
             <div class="qt-actions">
               <button type="button" class="btn-use-tech" @click="useTechnique(tech)">
-                Executar (-{{ tech.peCost }} PE)
+                Executar (-{{ getTechniqueProfile(tech).effectivePeCost }} PE)
               </button>
               <button type="button" class="btn-details" @click="selectedTechModal = tech">
                 Ver Detalhes
@@ -1248,6 +2494,895 @@ const emitSheetUpdateDebounced = debounce(() => {
 
     <!-- TAB: ATAQUES & ARMAS -->
     <div v-if="activeTab === 'ataques'" class="sheet-tab-content">
+      <div v-if="actionNotice" class="sv-action-notice">
+        {{ actionNotice }}
+      </div>
+
+      <!-- Controles Automatizados de Especialização em Combate -->
+      <div v-if="showSpecCombatPanel" class="combat-apt-panel combat-spec-panel">
+        <div class="combat-apt-head">
+          <div>
+            <span class="combat-apt-title combat-spec-title">⚔️ Especialização Automatizada em Combate</span>
+            <span class="combat-apt-sub">Ative posturas, estados de cena e ações rápidas; bônus, dados e CD são aplicados automaticamente.</span>
+          </div>
+          <div class="combat-spec-actions">
+            <button type="button" class="ca-btn-ghost" @click="resetSceneAptitudes" title="Desativa buffs de cena e zera PV temporários">
+              🌅 Nova Cena
+            </button>
+            <button type="button" class="ca-btn-ghost" @click="performLongRest" title="Restaura PV, PE/Estamina e usos">
+              ⛺ Descanso Longo
+            </button>
+          </div>
+        </div>
+
+        <div class="combat-apt-grid">
+          <!-- LUTADOR -->
+          <template v-if="effectiveSpecId === 'lutador'">
+            <div class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Empolgação</span>
+                <span class="ca-armed-badge">
+                  Nv {{ specRuntime.empolgacaoLevel ?? specRuntimeProfile.empolgacaoStart }}/{{ specRuntimeProfile.empolgacaoMax }}
+                  (+{{ specRuntimeProfile.empolgacaoDice }})
+                </span>
+              </div>
+              <div class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="setEmpolgacao((specRuntime.empolgacaoLevel ?? specRuntimeProfile.empolgacaoStart) - 1)"
+                >
+                  -
+                </button>
+                <span class="ca-count">{{ specRuntime.empolgacaoLevel ?? specRuntimeProfile.empolgacaoStart }}</span>
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="setEmpolgacao((specRuntime.empolgacaoLevel ?? specRuntimeProfile.empolgacaoStart) + 1)"
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.ajusteActive }"
+                  @click="specRuntime.ajusteActive = !specRuntime.ajusteActive; emitSheetUpdateDebounced()"
+                >
+                  Ajuste {{ specRuntime.ajusteActive ? 'ON' : 'OFF' }}
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.trabalhoDePesActive }"
+                  @click="rollTrabalhoDePes()"
+                >
+                  {{ specRuntime.trabalhoDePesActive ? `Pés (+${specRuntime.trabalhoDePesBonus || 0} DEF)` : 'Trab. Pés (-1 PE)' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-impacto-misto')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Impacto Misto</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.impactoMistoActive }"
+                  @click="specRuntime.impactoMistoActive = !specRuntime.impactoMistoActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.impactoMistoActive ? 'Ativo (Desarmado)' : 'Ativar' }}
+                </button>
+              </div>
+              <span class="ca-detail">Escala nos níveis 5, 10, 15 e 20 em golpes desarmados.</span>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-brutalidade')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Brutalidade</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.brutalidadeActive }"
+                  @click="toggleBrutalidade()"
+                >
+                  {{ specRuntime.brutalidadeActive ? 'Ativa' : `Ativar (-${2 + (specRuntime.brutalidadeExtraTiers || 0) * 2} PE)` }}
+                </button>
+              </div>
+              <div v-if="sheet.progression.level >= 8 || hasSpecAb('lutador-brutalidade-sanguinaria')" class="ca-controls">
+                <template v-if="sheet.progression.level >= 8">
+                  <span class="ca-detail">+PE:</span>
+                  <input
+                    v-model.number="specRuntime.brutalidadeExtraTiers"
+                    type="number"
+                    min="0"
+                    :max="Math.floor((sheet.progression.level - 4) / 4)"
+                    class="ca-num-input"
+                    @change="emitSheetUpdateDebounced()"
+                  />
+                </template>
+                <template v-if="hasSpecAb('lutador-brutalidade-sanguinaria')">
+                  <span class="ca-detail">Sangue:</span>
+                  <button
+                    type="button"
+                    class="ca-btn-ghost"
+                    @click="specRuntime.brutalidadeSanguinariaStacks = Math.max(0, (specRuntime.brutalidadeSanguinariaStacks || 0) - 1); emitSheetUpdateDebounced()"
+                  >
+                    -
+                  </button>
+                  <span class="ca-count">{{ specRuntime.brutalidadeSanguinariaStacks || 0 }}/{{ sheet.progression.trainingBonus }}</span>
+                  <button
+                    type="button"
+                    class="ca-btn-ghost"
+                    @click="specRuntime.brutalidadeSanguinariaStacks = Math.min(sheet.progression.trainingBonus, (specRuntime.brutalidadeSanguinariaStacks || 0) + 1); emitSheetUpdateDebounced()"
+                  >
+                    +
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-armas-absolutas')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Armas Absolutas</span>
+              </div>
+              <div class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: !specRuntime.armasAbsolutasMode || specRuntime.armasAbsolutasMode === 'off' }"
+                  @click="specRuntime.armasAbsolutasMode = 'off'; emitSheetUpdateDebounced()"
+                >
+                  Off
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.armasAbsolutasMode === 'defesa' }"
+                  @click="specRuntime.armasAbsolutasMode = 'defesa'; emitSheetUpdateDebounced()"
+                >
+                  +3 DEF
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.armasAbsolutasMode === 'ataque' }"
+                  @click="specRuntime.armasAbsolutasMode = 'ataque'; emitSheetUpdateDebounced()"
+                >
+                  +3 Atq
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-puxar-um-ar')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Puxar um Ar</span>
+                <span class="ca-armed-badge">{{ specRuntime.puxarUmArUsed || 0 }}/{{ sheet.progression.trainingBonus }}</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="usePuxarUmAr()">Curar Dano Desarmado</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-sobrevivente')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Sobrevivente</span>
+                <button type="button" class="ca-btn" @click="useSobrevivente()">Regenerar PV</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-eliminar-e-continuar')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Eliminar e Continuar</span>
+                <button type="button" class="ca-btn" @click="useEliminarEContinuar()">Ganhar PV Temp</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-aparar-projeteis')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Aparar Projéteis</span>
+                <button type="button" class="ca-btn" @click="useApararProjeteis()">Aparar (-1 PE)</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('lutador-resistir')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Resistir</span>
+                <select v-model.number="resistirPeChoice" class="ca-select">
+                  <option :value="1">1 PE (+2)</option>
+                  <option :value="2">2 PE (+4)</option>
+                </select>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="useResistir('constituicao', 'Fortitude')">Fortitude</button>
+                <button type="button" class="ca-btn" @click="useResistir('destreza', 'Reflexos')">Reflexos</button>
+              </div>
+            </div>
+          </template>
+
+          <!-- ATAQUE INCONSEQUENTE (LUTADOR OU RESTRINGIDO) -->
+          <div
+            v-if="hasSpecAb('lutador-ataque-inconsequente') || hasSpecAb('restringido-ataque-inconsequente')"
+            class="combat-apt-chip-box"
+          >
+            <div class="ca-row">
+              <span class="ca-name">Ataque Inconsequente</span>
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: specRuntime.ataqueInconsequenteActive }"
+                @click="toggleAtaqueInconsequente()"
+              >
+                {{ specRuntime.ataqueInconsequenteActive ? 'Armado (Vantagem)' : 'Armar Próx. Ataque' }}
+              </button>
+            </div>
+            <span class="ca-detail">-{{ sheet.progression.trainingBonus }} DEF até o próximo turno.</span>
+          </div>
+
+          <!-- ESPECIALISTA EM COMBATE -->
+          <template v-if="effectiveSpecId === 'especialista_combate'">
+            <div class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Pontos de Preparo</span>
+                <span class="ca-armed-badge">{{ specRuntime.preparoPoints ?? specRuntimeProfile.preparoMax }}/{{ specRuntimeProfile.preparoMax }}</span>
+              </div>
+              <div class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.preparoPoints = Math.max(0, (specRuntime.preparoPoints ?? specRuntimeProfile.preparoMax) - 1); emitSheetUpdateDebounced()"
+                >
+                  -
+                </button>
+                <span class="ca-count">{{ specRuntime.preparoPoints ?? specRuntimeProfile.preparoMax }}</span>
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.preparoPoints = Math.min(specRuntimeProfile.preparoMax, (specRuntime.preparoPoints ?? specRuntimeProfile.preparoMax) + 1); emitSheetUpdateDebounced()"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Postura Ativa</span>
+                <span v-if="hasSpecAb('especialista_combate-mestre-da-postura')" class="ca-armed-badge">Máx 2</span>
+              </div>
+              <div class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: (specRuntime.activePostures || []).includes('Postura do Sol') }"
+                  @click="togglePosture('Postura do Sol')"
+                >
+                  Sol
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: (specRuntime.activePostures || []).includes('Postura da Lua') }"
+                  @click="togglePosture('Postura da Lua')"
+                >
+                  Lua
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: (specRuntime.activePostures || []).includes('Postura da Terra') }"
+                  @click="togglePosture('Postura da Terra')"
+                >
+                  Terra
+                </button>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: (specRuntime.activePostures || []).includes('Postura do Céu') }"
+                  @click="togglePosture('Postura do Céu')"
+                >
+                  Céu
+                </button>
+                <button
+                  v-if="sheet.progression.level >= 6"
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: (specRuntime.activePostures || []).includes('Postura da Devastação') }"
+                  @click="togglePosture('Postura da Devastação')"
+                >
+                  Devastação
+                </button>
+              </div>
+              <div
+                v-if="(specRuntime.activePostures || []).includes('Postura da Terra') || (specRuntime.activePostures || []).includes('Postura da Devastação')"
+                class="ca-controls"
+              >
+                <button
+                  v-if="(specRuntime.activePostures || []).includes('Postura da Terra')"
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="alterTempHp(sheet.progression.level)"
+                >
+                  +{{ sheet.progression.level }} PV Temp (Terra)
+                </button>
+                <template v-if="(specRuntime.activePostures || []).includes('Postura da Devastação')">
+                  <span class="ca-detail">Acúmulos:</span>
+                  <button
+                    type="button"
+                    class="ca-btn-ghost"
+                    @click="specRuntime.devastacaoStacks = Math.max(0, (specRuntime.devastacaoStacks || 0) - 1); emitSheetUpdateDebounced()"
+                  >
+                    -
+                  </button>
+                  <span class="ca-count">{{ specRuntime.devastacaoStacks || 0 }}</span>
+                  <button
+                    type="button"
+                    class="ca-btn-ghost"
+                    @click="specRuntime.devastacaoStacks = (specRuntime.devastacaoStacks || 0) + 1; emitSheetUpdateDebounced()"
+                  >
+                    +
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_combate-espirito-de-luta')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Espírito de Luta</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.espiritoDeLutaActive }"
+                  @click="specRuntime.espiritoDeLutaActive = !specRuntime.espiritoDeLutaActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.espiritoDeLutaActive ? 'Ativo' : 'Ativar' }}
+                </button>
+              </div>
+              <div v-if="hasSpecAb('especialista_combate-espirito-incansavel')" class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.espiritoIncansavelActive }"
+                  @click="specRuntime.espiritoIncansavelActive = !specRuntime.espiritoIncansavelActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.espiritoIncansavelActive ? 'Incansável ON' : 'Espírito Incansável' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_combate-precisao-definitiva')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Precisão Definitiva</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.precisaoDefinitivaMode === 'dano' }"
+                  @click="specRuntime.precisaoDefinitivaMode = specRuntime.precisaoDefinitivaMode === 'dano' ? 'acerto' : 'dano'; emitSheetUpdateDebounced()"
+                >
+                  Modo: {{ specRuntime.precisaoDefinitivaMode === 'dano' ? 'Dano' : 'Acerto' }}
+                </button>
+              </div>
+              <div class="ca-controls">
+                <span class="ca-detail">PE:</span>
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.precisaoDefinitivaStacks = Math.max(0, (specRuntime.precisaoDefinitivaStacks || 0) - 1); emitSheetUpdateDebounced()"
+                >
+                  -
+                </button>
+                <span class="ca-count">{{ specRuntime.precisaoDefinitivaStacks || 0 }}/{{ 1 + Math.floor(sheet.progression.level / 4) }}</span>
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.precisaoDefinitivaStacks = Math.min(1 + Math.floor(sheet.progression.level / 4), (specRuntime.precisaoDefinitivaStacks || 0) + 1); emitSheetUpdateDebounced()"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_combate-arremessos-potentes')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Arremessos Potentes</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.arremessosPotentesActive }"
+                  @click="specRuntime.arremessosPotentesActive = !specRuntime.arremessosPotentesActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.arremessosPotentesActive ? 'Ignora RD (-1 PE)' : 'Ativar (-1 PE RD)' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_combate-ataque-concentrado')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Ataque Concentrado</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.ataqueConcentradoActive }"
+                  @click="specRuntime.ataqueConcentradoActive = !specRuntime.ataqueConcentradoActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.ataqueConcentradoActive ? 'Armado (Vantagem)' : 'Armar Próx. Ataque' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_combate-revigorar')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Revigorar</span>
+                <span class="ca-armed-badge">{{ specRuntime.revigorarUsed || 0 }}/{{ sheet.progression.trainingBonus }}</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="useRevigorar()">Curar PV</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_combate-compensar-erro')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Compensar Erro</span>
+              </div>
+              <div class="ca-controls">
+                <input v-model.number="compensarErroPeChoice" type="number" min="1" :max="sheet.progression.trainingBonus" class="ca-num-input" />
+                <button type="button" class="ca-btn" @click="useCompensarErro()">
+                  Rolar {{ Math.min(sheet.progression.trainingBonus, Math.max(1, compensarErroPeChoice)) }}d10
+                </button>
+              </div>
+            </div>
+          </template>
+
+          <!-- ESPECIALISTA EM TÉCNICA -->
+          <template v-if="effectiveSpecId === 'especialista_tecnica'">
+            <div v-if="hasSpecAb('especialista_tecnica-conjuracao-defensiva')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Conjuração Defensiva</span>
+                <select v-model.number="specRuntime.conjuracaoDefensivaSpellLevel" class="ca-select" @change="emitSheetUpdateDebounced()">
+                  <option :value="0">Off</option>
+                  <option v-for="nv in [1, 2, 3, 4, 5, 6]" :key="nv" :value="nv">Feitiço Nv {{ nv }} (+{{ nv }} DEF)</option>
+                </select>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_tecnica-economia-de-energia')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Economia de Energia</span>
+                <span class="ca-armed-badge">Reserva: {{ specRuntime.economiaDeEnergiaReserve || 0 }} PE</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn-ghost" @click="rollEconomiaRest('curto')">Desc. Curto</button>
+                <button type="button" class="ca-btn-ghost" @click="rollEconomiaRest('longo')">Desc. Longo</button>
+                <button
+                  v-if="(specRuntime.economiaDeEnergiaReserve || 0) > 0"
+                  type="button"
+                  class="ca-btn"
+                  @click="claimEconomiaReserve()"
+                >
+                  Resgatar +{{ specRuntime.economiaDeEnergiaReserve }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_tecnica-sobrecarregar')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Sobrecarregar Técnica</span>
+                <span class="ca-armed-badge">+{{ specRuntime.sobrecarregarPe || 0 }} CD/PE</span>
+              </div>
+              <div class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.sobrecarregarPe = Math.max(0, (specRuntime.sobrecarregarPe || 0) - 1); emitSheetUpdateDebounced()"
+                >
+                  -
+                </button>
+                <span class="ca-count">{{ specRuntime.sobrecarregarPe || 0 }}/{{ sheet.progression.trainingBonus }}</span>
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.sobrecarregarPe = Math.min(sheet.progression.trainingBonus, (specRuntime.sobrecarregarPe || 0) + 1); emitSheetUpdateDebounced()"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_tecnica-ciclagem-maldita')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Ciclagem Maldita</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.ciclagemMalditaActive }"
+                  @click="specRuntime.ciclagemMalditaActive = !specRuntime.ciclagemMalditaActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.ciclagemMalditaActive ? 'Armada (+Dados)' : 'Armar Próx. Técnica' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_tecnica-combate-amaldicoado')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Combate Amaldiçoado</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.combateAmaldicoadoActive }"
+                  @click="specRuntime.combateAmaldicoadoActive = !specRuntime.combateAmaldicoadoActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.combateAmaldicoadoActive ? 'Ativo (-2 PE)' : 'Modo -2 PE' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_tecnica-ate-a-ultima-gota')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Até a Última Gota</span>
+                <span class="ca-armed-badge">{{ specRuntime.ateUltimaGotaUsed || 0 }}/1</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="useAteUltimaGota()">Recuperar PE</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('especialista_tecnica-sacrificio-pela-energia')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Sacrifício pela Energia</span>
+                <button type="button" class="ca-btn" @click="useSacrificioPelaEnergia()">-6 PV → +2 PE</button>
+              </div>
+            </div>
+          </template>
+
+          <!-- SUPORTE -->
+          <template v-if="effectiveSpecId === 'suporte'">
+            <div class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Suporte em Combate</span>
+                <span class="ca-armed-badge">{{ specRuntime.suporteEmCombateUsed || 0 }}/{{ specRuntimeProfile.suporteHealMaxUses }}</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="useSuporteEmCombate()">Curar ({{ specRuntimeProfile.suporteHealFormula }})</button>
+                <button
+                  v-if="specRuntimeProfile.medicinaInfalivelMaxUses > 0"
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.medicinaInfalivelMaximizeNext }"
+                  @click="specRuntime.medicinaInfalivelMaximizeNext = !specRuntime.medicinaInfalivelMaximizeNext; emitSheetUpdateDebounced()"
+                >
+                  Maximizar ({{ specRuntime.medicinaInfalivelUsed || 0 }}/{{ specRuntimeProfile.medicinaInfalivelMaxUses }})
+                </button>
+              </div>
+            </div>
+
+            <div class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Versatilidade</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.versatilidadeSuporteActive }"
+                  @click="toggleVersatilidadeSuporte()"
+                >
+                  {{ specRuntime.versatilidadeSuporteActive ? 'Ativa (Próx. Perícia)' : 'Ativar (-1 PE)' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('suporte-necessidade-de-continuar')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Necessidade de Continuar</span>
+                <span class="ca-armed-badge">{{ specRuntime.necessidadeDeContinuarUsed || 0 }}/4</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="useNecessidadeDeContinuar()">Conceder PV Temp</button>
+              </div>
+            </div>
+          </template>
+
+          <!-- RESTRINGIDO -->
+          <template v-if="effectiveSpecId === 'restringido' || sheet.build.isRestricted">
+            <div v-if="sheet.progression.level >= 2 && specRuntimeProfile.sneakAttackDice" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Ataque Furtivo</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.ataqueFurtivoActive }"
+                  @click="specRuntime.ataqueFurtivoActive = !specRuntime.ataqueFurtivoActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.ataqueFurtivoActive ? `Armado (+${specRuntimeProfile.sneakAttackDice})` : `Armar (+${specRuntimeProfile.sneakAttackDice})` }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('restringido-surto-de-adrenalina')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Surto de Adrenalina</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.surtoAdrenalinaActive }"
+                  @click="toggleSurtoAdrenalina()"
+                >
+                  {{ specRuntime.surtoAdrenalinaActive ? 'Ativo' : 'Ativar (-3+ Est.)' }}
+                </button>
+              </div>
+              <div
+                v-if="hasSpecAb('restringido-adrenalina-absoluta') || hasSpecAb('restringido-adrenalina-intensificadora')"
+                class="ca-controls"
+              >
+                <button
+                  v-if="hasSpecAb('restringido-adrenalina-absoluta')"
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.adrenalinaAbsolutaActive }"
+                  @click="specRuntime.adrenalinaAbsolutaActive = !specRuntime.adrenalinaAbsolutaActive; emitSheetUpdateDebounced()"
+                >
+                  Absoluta (+1 Est.)
+                </button>
+                <button
+                  v-if="hasSpecAb('restringido-adrenalina-intensificadora')"
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.adrenalinaIntensificadoraActive }"
+                  @click="specRuntime.adrenalinaIntensificadoraActive = !specRuntime.adrenalinaIntensificadoraActive; emitSheetUpdateDebounced()"
+                >
+                  Intensificadora (+2 Est.)
+                </button>
+              </div>
+              <div
+                v-if="hasSpecAb('restringido-adrenalina-intensificadora') && specRuntime.adrenalinaIntensificadoraActive"
+                class="ca-controls"
+              >
+                <span class="ca-detail">Atlet.:</span>
+                <input
+                  v-model.number="specRuntime.adrenalinaAtletismoBonus"
+                  type="number"
+                  min="0"
+                  :max="specAdrenalinaSplitCap"
+                  class="ca-num-input"
+                  @change="emitSheetUpdateDebounced()"
+                />
+                <span class="ca-detail">Acrob.:</span>
+                <input
+                  v-model.number="specRuntime.adrenalinaAcrobaciaBonus"
+                  type="number"
+                  min="0"
+                  :max="Math.max(0, specAdrenalinaSplitCap - (specRuntime.adrenalinaAtletismoBonus || 0))"
+                  class="ca-num-input"
+                  @change="emitSheetUpdateDebounced()"
+                />
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('restringido-foco-no-inimigo')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Foco no Inimigo</span>
+                <button
+                  type="button"
+                  class="ca-toggle-btn"
+                  :class="{ on: specRuntime.focoNoInimigoActive }"
+                  @click="specRuntime.focoNoInimigoActive = !specRuntime.focoNoInimigoActive; emitSheetUpdateDebounced()"
+                >
+                  {{ specRuntime.focoNoInimigoActive ? 'Ativo' : 'Ativar' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('restringido-cacador-de-feiticeiros')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Caçador de Feiticeiros</span>
+                <span class="ca-armed-badge">{{ specRuntime.cacadorDeFeiticeirosTiers || 0 }}/{{ 1 + Math.floor(sheet.progression.level / 5) }}</span>
+              </div>
+              <div class="ca-controls">
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.cacadorDeFeiticeirosTiers = Math.max(0, (specRuntime.cacadorDeFeiticeirosTiers || 0) - 1); emitSheetUpdateDebounced()"
+                >
+                  -
+                </button>
+                <span class="ca-count">{{ specRuntime.cacadorDeFeiticeirosTiers || 0 }}</span>
+                <button
+                  type="button"
+                  class="ca-btn-ghost"
+                  @click="specRuntime.cacadorDeFeiticeirosTiers = Math.min(1 + Math.floor(sheet.progression.level / 5), (specRuntime.cacadorDeFeiticeirosTiers || 0) + 1); emitSheetUpdateDebounced()"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('restringido-corpo-de-aco')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Corpo de Aço</span>
+                <button type="button" class="ca-btn" @click="useCorpoDeAcoRegen()">Regenerar PV</button>
+              </div>
+            </div>
+
+            <div v-if="hasSpecAb('restringido-ainda-de-pe')" class="combat-apt-chip-box">
+              <div class="ca-row">
+                <span class="ca-name">Ainda de Pé</span>
+                <span class="ca-armed-badge">{{ specRuntime.aindaDePeUsed || 0 }}/1</span>
+              </div>
+              <div class="ca-controls">
+                <button type="button" class="ca-btn" @click="useAindaDePe()">Curar (Reação)</button>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- Modificadores & Buffs de Aptidões em Combate -->
+      <div v-if="hasCombatAptitudes" class="combat-apt-panel">
+        <div class="combat-apt-head">
+          <span class="combat-apt-title">⚡ Aptidões Automatizadas em Combate</span>
+          <span class="combat-apt-sub">Ative ou arme modificadores; ataques e rolagens de dano aplicam tudo automaticamente.</span>
+        </div>
+
+        <div class="combat-apt-grid">
+          <!-- Afinidade Ampliada -->
+          <div v-if="hasAptitude('afinidade-ampliada')" class="combat-apt-chip-box active-passive">
+            <span class="ca-name">Afinidade Ampliada</span>
+            <span class="ca-detail">
+              +{{ 1 + (Number(aptitudes.aura) || 0) }} dano em
+              <strong>{{ sheetSelectedAptitudes.find(a => a.aptitudeId === 'afinidade-ampliada')?.selectedOption || 'Elemento' }}</strong>
+            </span>
+          </div>
+
+          <!-- Aura Elemental -->
+          <div v-if="hasAptitude('aura-elemental')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Aura Elemental</span>
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.auraElementalActive !== false }"
+                @click="aptitudeRuntime.auraElementalActive = aptitudeRuntime.auraElementalActive === false; emitSheetUpdateDebounced()"
+              >
+                {{ aptitudeRuntime.auraElementalActive !== false ? 'Ativa' : 'Desativada' }}
+              </button>
+            </div>
+            <span class="ca-detail">
+              {{ sheetSelectedAptitudes.find(a => a.aptitudeId === 'aura-elemental')?.selectedOption || 'Elemento' }}
+              (+{{ (Number(aptitudes.aura) || 0) >= 5 ? '1d10' : (Number(aptitudes.aura) || 0) >= 3 ? '1d8' : (Number(aptitudes.aura) || 0) >= 2 ? '1d6' : '1d4' }})
+            </span>
+          </div>
+
+          <!-- Canalizar em Golpe -->
+          <div v-if="hasAptitude('canalizar-em-golpe')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Canalizar em Golpe</span>
+              <span v-if="aptitudeRuntime.canalizarPeSpent" class="ca-armed-badge">Armado: {{ aptitudeRuntime.canalizarPeSpent }} PE</span>
+            </div>
+            <div class="ca-controls">
+              <input v-model.number="canalizarPeChoice" type="number" min="1" :max="maxCanalizarPe" class="ca-num-input" />
+              <button type="button" class="ca-btn" @click="armCanalizarEmGolpe(canalizarPeChoice)">
+                Armar (-{{ Math.min(maxCanalizarPe, Math.max(1, canalizarPeChoice)) }} PE)
+              </button>
+              <button
+                v-if="aptitudeRuntime.canalizarPeSpent"
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.canalizarPeSpent = 0; emitSheetUpdateDebounced()"
+              >
+                Limpar
+              </button>
+            </div>
+          </div>
+
+          <!-- Canalizar Energia Reversa -->
+          <div v-if="hasAptitude('canalizar-energia-reversa')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Canalizar ER (vs Maldição)</span>
+              <span v-if="aptitudeRuntime.canalizarEnergiaReversaPerSpent" class="ca-armed-badge">
+                +{{ aptitudeRuntime.canalizarEnergiaReversaPerSpent * 2 }}d6
+              </span>
+            </div>
+            <div class="ca-controls">
+              <input v-model.number="canalizarErPerChoice" type="number" min="1" :max="sheet.progression.trainingBonus" class="ca-num-input" />
+              <button type="button" class="ca-btn" @click="armCanalizarEr(canalizarErPerChoice)">
+                Armar (-{{ Math.min(sheet.progression.trainingBonus, Math.max(1, canalizarErPerChoice)) * 2 }} PE)
+              </button>
+              <button
+                v-if="aptitudeRuntime.canalizarEnergiaReversaPerSpent"
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.canalizarEnergiaReversaPerSpent = 0; emitSheetUpdateDebounced()"
+              >
+                Limpar
+              </button>
+            </div>
+          </div>
+
+          <!-- Concentrar Aura -->
+          <div v-if="hasAptitude('concentrar-aura')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Concentrar Aura</span>
+              <span class="ca-detail">+{{ aptitudeRuntime.concentrarAuraCount || 0 }}d8 Energético</span>
+            </div>
+            <div class="ca-controls">
+              <button type="button" class="ca-btn-ghost" @click="setConcentrarAuraCount((aptitudeRuntime.concentrarAuraCount || 0) - 1)">-</button>
+              <span class="ca-count">{{ aptitudeRuntime.concentrarAuraCount || 0 }} / {{ 1 + (Number(aptitudes.aura) || 0) }}</span>
+              <button type="button" class="ca-btn-ghost" @click="setConcentrarAuraCount((aptitudeRuntime.concentrarAuraCount || 0) + 1)">+</button>
+            </div>
+          </div>
+
+          <!-- Absorção Elemental -->
+          <div v-if="hasAptitude('absorcao-elemental')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Absorção Elemental</span>
+              <span v-if="aptitudeRuntime.absorcaoElementalElement" class="ca-armed-badge">{{ aptitudeRuntime.absorcaoElementalElement }}</span>
+            </div>
+            <div class="ca-controls">
+              <select v-model="absorcaoElChoice" class="ca-select">
+                <option v-for="el in ELEMENTAL_DAMAGE_TYPES" :key="el" :value="el">{{ el }}</option>
+              </select>
+              <button type="button" class="ca-btn" @click="armAbsorcaoElemental(absorcaoElChoice)">Armar</button>
+              <button
+                v-if="aptitudeRuntime.absorcaoElementalElement"
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.absorcaoElementalElement = undefined; emitSheetUpdateDebounced()"
+              >
+                Limpar
+              </button>
+            </div>
+          </div>
+
+          <!-- Golpe com Aura -->
+          <div v-if="hasAptitude('golpe-com-aura')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Golpe com Aura</span>
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.golpeComAuraArmed }"
+                @click="armGolpeComAura()"
+              >
+                {{ aptitudeRuntime.golpeComAuraArmed ? `Armado (+${Number(aptitudes.aura) || 0} CD)` : 'Armar (-1 PE)' }}
+              </button>
+            </div>
+            <span class="ca-detail">CD da aura imbuída: {{ spellSaveDC + (Number(aptitudes.aura) || 0) }}</span>
+          </div>
+
+          <!-- Raio Negro / Faíscas Negras -->
+          <div v-if="hasAptitude('raio-negro') || hasAptitude('abencoado-pelas-faiscas-negras')" class="combat-apt-chip-box">
+            <div class="ca-row">
+              <span class="ca-name">Raio Negro (Kokusen)</span>
+              <span class="ca-armed-badge">Margem: {{ unarmedProfile.kokusenMargin ?? 20 }}</span>
+            </div>
+            <div class="ca-controls">
+              <span class="ca-detail">Consciência:</span>
+              <button
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.conscienciaAbsolutaStacks = Math.max(0, (aptitudeRuntime.conscienciaAbsolutaStacks || 0) - 1); emitSheetUpdateDebounced()"
+              >
+                -
+              </button>
+              <span class="ca-count">{{ aptitudeRuntime.conscienciaAbsolutaStacks || 0 }}/{{ maxKokusenStacks }}</span>
+              <button
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.conscienciaAbsolutaStacks = Math.min(maxKokusenStacks, (aptitudeRuntime.conscienciaAbsolutaStacks || 0) + 1); emitSheetUpdateDebounced()"
+              >
+                +
+              </button>
+              <button
+                v-if="hasAptitude('abencoado-pelas-faiscas-negras')"
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.posKokusenCenaActive }"
+                @click="toggleRuntimeFlag('posKokusenCenaActive', 0, 'Pós-Kokusen')"
+              >
+                {{ aptitudeRuntime.posKokusenCenaActive ? 'Pós-Kokusen ON' : 'Pós-Kokusen' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- Quick Base Attacks Row -->
       <div class="quick-attacks-row">
         <!-- Ataque Desarmado -->
@@ -1256,21 +3391,40 @@ const emitSheetUpdateDebounced = debounce(() => {
             <span class="qa-badge">Desarmado</span>
             <h4 class="qa-title">Golpe Desarmado</h4>
           </div>
-          <p class="qa-formula">Acerto: 1d20 {{ (calculateModifier(sheet.attributes.forca) + sheet.progression.trainingBonus) >= 0 ? `+ ${calculateModifier(sheet.attributes.forca) + sheet.progression.trainingBonus}` : `- ${Math.abs(calculateModifier(sheet.attributes.forca) + sheet.progression.trainingBonus)}` }} · Dano: 1d4 {{ calculateModifier(sheet.attributes.forca) >= 0 ? `+ ${calculateModifier(sheet.attributes.forca)}` : `- ${Math.abs(calculateModifier(sheet.attributes.forca))}` }} (Impacto)</p>
+          <p class="qa-formula">
+            Acerto: 1d20 {{ unarmedAttackBonus >= 0 ? `+ ${unarmedAttackBonus}` : `- ${Math.abs(unarmedAttackBonus)}` }}
+            · Dano: {{ unarmedProfile.effectiveDamageDice }}<template v-if="unarmedProfile.extraDice.length > 0"> + {{ unarmedProfile.extraDice.join(' + ') }}</template>
+            <template v-if="unarmedDamageBonus !== 0"> {{ unarmedDamageBonus >= 0 ? '+' : '-' }} {{ Math.abs(unarmedDamageBonus) }}</template>
+            ({{ unarmedProfile.damageTypeNote }}) · Crítico: {{ unarmedProfile.effectiveCritical }}
+          </p>
+          <div v-if="unarmedProfile.activeChips.length > 0" class="sv-combat-chips">
+            <span v-for="chip in unarmedProfile.activeChips" :key="chip.key" class="sv-combat-chip">
+              ⚡ {{ chip.label }}
+            </span>
+          </div>
           <div class="qa-actions">
             <button 
               type="button" 
               class="btn-roll-atk"
-              @click="rollAttack(calculateModifier(sheet.attributes.forca) + sheet.progression.trainingBonus, '20/x2', 'Golpe Desarmado')"
+              @click="rollUnarmedAttack()"
             >
               🎲 Rolar Ataque
             </button>
             <button 
               type="button" 
               class="btn-roll-dmg"
-              @click="rollDice(`1d4 ${calculateModifier(sheet.attributes.forca) >= 0 ? '+' : '-'} ${Math.abs(calculateModifier(sheet.attributes.forca))}`, 'Dano: Golpe Desarmado (Impacto)')"
+              @click="rollUnarmedDamage(false, false)"
             >
               💥 Rolar Dano
+            </button>
+            <button
+              v-if="unarmedProfile.kokusenMargin !== null"
+              type="button"
+              class="btn-wp-kokusen"
+              @click="rollUnarmedDamage(false, true)"
+              title="Dano 1,5× do Raio Negro (ignora RD e resistências)"
+            >
+              ⚡ Kokusen
             </button>
           </div>
         </div>
@@ -1281,12 +3435,15 @@ const emitSheetUpdateDebounced = debounce(() => {
             <span class="qa-badge curse">Feitiçaria</span>
             <h4 class="qa-title">Ataque de Técnica / Feitiço</h4>
           </div>
-          <p class="qa-formula">Acerto: 1d20 {{ (calculateModifier(sheet.attributes.inteligencia) + sheet.progression.trainingBonus) >= 0 ? `+ ${calculateModifier(sheet.attributes.inteligencia) + sheet.progression.trainingBonus}` : `- ${Math.abs(calculateModifier(sheet.attributes.inteligencia) + sheet.progression.trainingBonus)}` }} · CD de Resistência: {{ spellSaveDC }}</p>
+          <p class="qa-formula">
+            Acerto: 1d20 {{ mysticAttackBonus >= 0 ? `+ ${mysticAttackBonus}` : `- ${Math.abs(mysticAttackBonus)}` }}
+            · CD de Resistência: {{ spellSaveDC }}
+          </p>
           <div class="qa-actions">
             <button 
               type="button" 
               class="btn-roll-atk"
-              @click="rollAttack(calculateModifier(sheet.attributes.inteligencia) + sheet.progression.trainingBonus, '20/x2', 'Ataque de Técnica/Feitiço')"
+              @click="rollAttack(mysticAttackBonus, '20/x2', 'Ataque de Técnica/Feitiço')"
             >
               🔮 Rolar Ataque Místico
             </button>
@@ -1312,7 +3469,10 @@ const emitSheetUpdateDebounced = debounce(() => {
               <h4 class="sw-name">{{ wp.name }}</h4>
             </div>
             <div class="sw-crit-range">
-              <span>Crítico: <strong>{{ wp.critical || '20/x2' }}</strong></span>
+              <span>Crítico: <strong>{{ getWeaponProfile(wp).effectiveCritical }}</strong></span>
+              <span v-if="getWeaponProfile(wp).kokusenMargin !== null">
+                Kokusen: <strong>{{ getWeaponProfile(wp).kokusenMargin }}–20</strong>
+              </span>
               <span>Alcance: <strong>{{ wp.range || 'Corpo a corpo' }}</strong></span>
             </div>
           </div>
@@ -1327,13 +3487,22 @@ const emitSheetUpdateDebounced = debounce(() => {
             <div class="sw-detail-col">
               <span class="sw-lbl">Dano:</span>
               <span class="sw-val dmg-highlight">
-                {{ wp.damageDice }}
+                {{ getWeaponProfile(wp).effectiveDamageDice }}
+                <template v-if="getWeaponProfile(wp).extraDice.length > 0">
+                  + {{ getWeaponProfile(wp).extraDice.join(' + ') }}
+                </template>
                 <template v-if="getWeaponDamageBonus(wp) !== 0">
                   {{ getWeaponDamageBonus(wp) > 0 ? '+' : '-' }} {{ Math.abs(getWeaponDamageBonus(wp)) }}
                 </template>
-                <span class="sw-dtype">({{ wp.damageType }})</span>
+                <span class="sw-dtype">({{ getWeaponProfile(wp).damageTypeNote }})</span>
               </span>
             </div>
+          </div>
+
+          <div v-if="getWeaponProfile(wp).activeChips.length > 0" class="sv-combat-chips">
+            <span v-for="chip in getWeaponProfile(wp).activeChips" :key="chip.key" class="sv-combat-chip">
+              ⚡ {{ chip.label }}
+            </span>
           </div>
 
           <div v-if="wp.properties" class="sw-props">
@@ -1353,17 +3522,26 @@ const emitSheetUpdateDebounced = debounce(() => {
             <button 
               type="button" 
               class="btn-wp-dmg"
-              @click="rollWeaponDamage(wp, false)"
+              @click="rollWeaponDamage(wp, false, false)"
             >
               💥 Rolar Dano
             </button>
             <button 
               type="button" 
               class="btn-wp-crit"
-              @click="rollWeaponDamage(wp, true)"
+              @click="rollWeaponDamage(wp, true, false)"
               title="Rola o dobro dos dados de dano no acerto crítico"
             >
               ★ Crítico
+            </button>
+            <button
+              v-if="getWeaponProfile(wp).kokusenMargin !== null"
+              type="button"
+              class="btn-wp-kokusen"
+              @click="rollWeaponDamage(wp, false, true)"
+              title="Rola dano 1,5× de Raio Negro (Kokusen), ignorando RD e resistências"
+            >
+              ⚡ Kokusen
             </button>
           </div>
         </div>
@@ -1381,15 +3559,23 @@ const emitSheetUpdateDebounced = debounce(() => {
         <div class="section-top-row">
           <div>
             <h2 class="sub-tab-title">Aptidões Amaldiçoadas ({{ sheetSelectedAptitudes.length }})</h2>
-            <p class="sub-tab-desc">Fórmulas calculadas em tempo real conforme seus níveis de aptidão (AU, CL, BAR, DOM, ER) e atributos.</p>
+            <p class="sub-tab-desc">Fórmulas, elementos, usos e ações automatizadas em tempo real conforme seus níveis de aptidão (AU, CL, BAR, DOM, ER).</p>
           </div>
-          <button
-            type="button"
-            class="btn-details"
-            @click="showDomainRulesSheet = !showDomainRulesSheet"
-          >
-            {{ showDomainRulesSheet ? 'Ocultar Regras de Domínio' : 'Regras de Domínios & Barreiras' }}
-          </button>
+          <div class="sv-apt-header-btns">
+            <button type="button" class="btn-details" @click="resetSceneAptitudes" title="Desativa buffs de cena e zera PV temporários">
+              🌅 Nova Cena
+            </button>
+            <button type="button" class="btn-details" @click="performLongRest" title="Restaura PV, PE e todos os usos de aptidões">
+              ⛺ Descanso Longo
+            </button>
+            <button
+              type="button"
+              class="btn-details"
+              @click="showDomainRulesSheet = !showDomainRulesSheet"
+            >
+              {{ showDomainRulesSheet ? 'Ocultar Regras de Domínio' : 'Regras de Domínios & Barreiras' }}
+            </button>
+          </div>
         </div>
 
         <div v-if="showDomainRulesSheet" class="sv-domain-rules-box">
@@ -1434,7 +3620,30 @@ const emitSheetUpdateDebounced = debounce(() => {
                   {{ getAptitudeActionTag(apt.aptitudeId) }}
                 </span>
               </div>
-              <span v-if="apt.selectedOption" class="sv-apt-choice">{{ apt.selectedOption }}</span>
+              <span v-if="apt.selectedOption && !APTITUDE_CHOICE_OPTIONS[apt.aptitudeId]" class="sv-apt-choice">{{ apt.selectedOption }}</span>
+            </div>
+
+            <!-- Seletor de Elemento direto na ficha -->
+            <div v-if="APTITUDE_CHOICE_OPTIONS[apt.aptitudeId]?.length" class="sv-apt-inline-row">
+              <span class="sv-inline-lbl">Elemento:</span>
+              <select
+                v-model="apt.selectedOption"
+                class="ca-select"
+                @change="emitSheetUpdateDebounced()"
+              >
+                <option v-for="opt in APTITUDE_CHOICE_OPTIONS[apt.aptitudeId]" :key="opt" :value="opt">
+                  {{ opt }}
+                </option>
+              </select>
+              <button
+                v-if="apt.aptitudeId === 'aura-elemental'"
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.auraElementalActive !== false }"
+                @click="aptitudeRuntime.auraElementalActive = aptitudeRuntime.auraElementalActive === false; emitSheetUpdateDebounced()"
+              >
+                {{ aptitudeRuntime.auraElementalActive !== false ? 'Ativa nos Ataques' : 'Desativada' }}
+              </button>
             </div>
 
             <div v-if="getSheetAptitudeLiveMetric(apt.aptitudeId)" class="sv-apt-metric">
@@ -1443,7 +3652,280 @@ const emitSheetUpdateDebounced = debounce(() => {
 
             <p class="ft-desc">{{ apt.summary }}</p>
 
-            <div v-if="getSheetAptitudeAction(apt.aptitudeId)" class="ft-actions">
+            <!-- Controles Automatizados Específicos -->
+            <div v-if="apt.aptitudeId === 'afinidade-ampliada'" class="sv-apt-auto-note">
+              ⚡ Automatizada: +{{ 1 + (Number(aptitudes.aura) || 0) }} dano em armas, Aura Elemental, Absorção e Técnicas do elemento escolhido.
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-anuladora'" class="sv-apt-controls">
+              <span class="sv-ctrl-meta">Usos: <strong>{{ auraAnuladoraCostChoice ? `${aptitudeRuntime.auraAnuladoraUsed || 0}/${sheet.progression.trainingBonus}` : '' }}</strong></span>
+              <select v-model.number="auraAnuladoraCostChoice" class="ca-select">
+                <option :value="2">Cond. Fraca (2 PE)</option>
+                <option :value="4">Cond. Média (4 PE)</option>
+                <option :value="6">Cond. Forte (6 PE)</option>
+                <option :value="10">Cond. Extrema (10 PE)</option>
+              </select>
+              <button type="button" class="btn-use-tech" @click="useAuraAnuladora(auraAnuladoraCostChoice)">
+                Anular (-{{ auraAnuladoraCostChoice }} PE)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-controlada'" class="sv-apt-controls">
+              <button type="button" class="btn-use-tech" @click="armAuraControladaFull">
+                {{ aptitudeRuntime.auraControladaFullNext ? `Armado: +${Number(aptitudes.aura) || 0} Furtividade` : `1 PE → +${Number(aptitudes.aura) || 0} na Próx. Furtividade` }}
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-de-contencao'" class="sv-apt-controls">
+              <span class="sv-ctrl-meta">Usos cena: <strong>{{ aptitudeRuntime.auraDeContencaoUsed || 0 }}/{{ Math.max(1, Math.floor((Number(aptitudes.aura) || 0) / 2)) }}</strong></span>
+              <button type="button" class="btn-details" @click="useAuraDeContencao(false)">Rolar Agarrar</button>
+              <button type="button" class="btn-use-tech" @click="useAuraDeContencao(true)">Agarrar c/ Vantagem (-1 PE)</button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'absorcao-elemental'" class="sv-apt-controls">
+              <select v-model="absorcaoElChoice" class="ca-select">
+                <option v-for="el in ELEMENTAL_DAMAGE_TYPES" :key="el" :value="el">{{ el }}</option>
+              </select>
+              <button type="button" class="btn-use-tech" @click="armAbsorcaoElemental(absorcaoElChoice)">
+                Absorver (Reação)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-excessiva'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.auraExcessivaActive }"
+                @click="toggleRuntimeFlag('auraExcessivaActive', 2, apt.name)"
+              >
+                {{ aptitudeRuntime.auraExcessivaActive ? `Ativa (+${2 * (Number(aptitudes.aura) || 0)} RD)` : 'Ativar (-2 PE)' }}
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-impenetravel'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.auraImpenetravelActive }"
+                @click="toggleRuntimeFlag('auraImpenetravelActive', 3, apt.name)"
+              >
+                {{ aptitudeRuntime.auraImpenetravelActive ? 'Resistência Física Ativa' : 'Ativar (-3 PE)' }}
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'casulo-de-energia'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.casuloDeEnergiaActive }"
+                @click="toggleRuntimeFlag('casuloDeEnergiaActive', 6, apt.name)"
+              >
+                {{ aptitudeRuntime.casuloDeEnergiaActive ? 'Casulo Ativo' : 'Formar Casulo (-6 PE)' }}
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'concentrar-aura'" class="sv-apt-controls">
+              <span class="sv-ctrl-meta">Desabilitadas: <strong>{{ aptitudeRuntime.concentrarAuraCount || 0 }}/{{ 1 + (Number(aptitudes.aura) || 0) }}</strong></span>
+              <button type="button" class="ca-btn-ghost" @click="setConcentrarAuraCount((aptitudeRuntime.concentrarAuraCount || 0) - 1)">-</button>
+              <button type="button" class="ca-btn-ghost" @click="setConcentrarAuraCount((aptitudeRuntime.concentrarAuraCount || 0) + 1)">+</button>
+              <button type="button" class="btn-use-tech" @click="activateAptitude(apt)">Rolar 1d8</button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'golpe-com-aura'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.golpeComAuraArmed }"
+                @click="armGolpeComAura()"
+              >
+                {{ aptitudeRuntime.golpeComAuraArmed ? `Armado (CD ${spellSaveDC + (Number(aptitudes.aura) || 0)})` : 'Armar Golpe (-1 PE)' }}
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-lacerante'" class="sv-apt-controls">
+              <span class="sv-ctrl-meta">CD {{ spellSaveDC }}</span>
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.auraLaceranteActive }"
+                @click="toggleRuntimeFlag('auraLaceranteActive', 0, apt.name)"
+              >
+                {{ aptitudeRuntime.auraLaceranteActive ? 'Ativa (1 rod.)' : 'Ativar' }}
+              </button>
+              <button type="button" class="btn-use-tech" @click="activateAptitude(apt)">Rolar Dano</button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-inofensiva'" class="sv-apt-controls">
+              <button type="button" class="btn-use-tech" @click="rollAptitudeSkillCheck('Feitiçaria', 'Aura Inofensiva (Feitiçaria vs Atenção)')">
+                Rolar Feitiçaria
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'aura-redirecionadora'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="btn-use-tech"
+                @click="spendPeOrNotify(2, 'Aura Redirecionadora') && pushLogEntry(diceRollerAttack(1 + Math.floor((Number(aptitudes.aura) || 0) / 2), '20', 'Aura Redirecionadora'))"
+              >
+                Redirecionar (-2 PE · +{{ 1 + Math.floor((Number(aptitudes.aura) || 0) / 2) }})
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'canalizar-em-golpe' || apt.aptitudeId === 'canalizacao-avancada' || apt.aptitudeId === 'canalizacao-maxima'" class="sv-apt-controls">
+              <input v-model.number="canalizarPeChoice" type="number" min="1" :max="maxCanalizarPe" class="ca-num-input" />
+              <button type="button" class="btn-use-tech" @click="armCanalizarEmGolpe(canalizarPeChoice)">
+                Armar p/ Ataque (-{{ Math.min(maxCanalizarPe, Math.max(1, canalizarPeChoice)) }} PE)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'canalizar-energia-reversa'" class="sv-apt-controls">
+              <input v-model.number="canalizarErPerChoice" type="number" min="1" :max="sheet.progression.trainingBonus" class="ca-num-input" />
+              <button type="button" class="btn-use-tech" @click="armCanalizarEr(canalizarErPerChoice)">
+                Armar p/ Ataque (-{{ Math.min(sheet.progression.trainingBonus, Math.max(1, canalizarErPerChoice)) * 2 }} PE)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'estimulo-muscular' || apt.aptitudeId === 'estimulo-muscular-avancado'" class="sv-apt-controls">
+              <input v-model.number="estimuloSkillPeChoice" type="number" min="1" :max="Math.max(1, Number(aptitudes.controleLeitura) || 1)" class="ca-num-input" />
+              <button type="button" class="btn-use-tech" @click="useEstimuloMuscular('pericia')">
+                +Perícia (-{{ Math.min(Math.max(1, Number(aptitudes.controleLeitura) || 1), Math.max(1, estimuloSkillPeChoice)) }} PE)
+              </button>
+              <button type="button" class="btn-details" @click="useEstimuloMuscular('movimento')">
+                Mov. (-{{ hasAptitude('estimulo-muscular-avancado') ? 2 : 1 }} PE)
+              </button>
+              <button type="button" class="btn-details" @click="useEstimuloMuscular('pular')">Pular (-1 PE)</button>
+              <button type="button" class="btn-details" @click="useEstimuloMuscular('empurrar')">Empurrar (-2 PE)</button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'leitura-de-aura'" class="sv-apt-controls">
+              <button type="button" class="btn-use-tech" @click="rollAptitudeSkillCheck('Feitiçaria', 'Leitura de Aura (Feitiçaria)')">
+                Rolar Feitiçaria
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'leitura-rapida-de-energia'" class="sv-apt-controls">
+              <button type="button" class="btn-use-tech" @click="rollAptitudeSkillCheck('Percepção', 'Leitura Rápida de Energia', Number(aptitudes.controleLeitura) || 0)">
+                Rolar Percepção (+{{ Number(aptitudes.controleLeitura) || 0 }})
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'rastreio-avancado'" class="sv-apt-controls">
+              <button type="button" class="btn-use-tech" @click="rollAptitudeSkillCheck('Investigação', 'Rastreio Avançado (Investigação)')">
+                Investigação
+              </button>
+              <button type="button" class="btn-details" @click="rollAptitudeSkillCheck('Percepção', 'Rastreio Avançado (Percepção)')">
+                Percepção
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'projetar-energia' || apt.aptitudeId === 'projecao-avancada' || apt.aptitudeId === 'projecao-maxima'" class="sv-apt-controls">
+              <input v-model.number="projecaoPeChoice" type="number" min="1" :max="1 + (Number(aptitudes.controleLeitura) || 0)" class="ca-num-input" />
+              <button type="button" class="btn-details" @click="castProjetarEnergia('attack')">🎯 Ataque</button>
+              <button type="button" class="btn-use-tech" @click="castProjetarEnergia('damage')">
+                💥 Dano (-{{ Math.min(1 + (Number(aptitudes.controleLeitura) || 0), Math.max(1, projecaoPeChoice)) }} PE)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'energia-reversa' || apt.aptitudeId === 'cura-amplificada'" class="sv-apt-controls">
+              <input v-model.number="erPerChoice" type="number" min="1" :max="maxErPer" class="ca-num-input" />
+              <button type="button" class="btn-use-tech" @click="castEnergiaReversa">
+                💚 Curar {{ Math.min(maxErPer, Math.max(1, erPerChoice)) }} PER (-{{ Math.min(maxErPer, Math.max(1, erPerChoice)) * 2 }} PE)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'revestimento-de-dominio'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.revestimentoDeDominioActive }"
+                @click="toggleRuntimeFlag('revestimentoDeDominioActive', 5, apt.name)"
+              >
+                {{ aptitudeRuntime.revestimentoDeDominioActive ? 'Revestimento Ativo' : 'Ativar (-5 PE)' }}
+              </button>
+              <button v-if="aptitudeRuntime.revestimentoDeDominioActive" type="button" class="btn-use-tech" @click="activateAptitude(apt)">
+                Sustentar (-5 PE)
+              </button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'dominio-simples'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.dominioSimplesActive }"
+                @click="activateDurabilityAptitude('dominioSimplesActive', 'dominioSimplesDurability', 5, 'Domínio Simples')"
+              >
+                {{ aptitudeRuntime.dominioSimplesActive ? 'Ativo' : 'Erguer (-5 PE)' }}
+              </button>
+              <span class="sv-ctrl-meta">
+                Durab: <strong>{{ aptitudeRuntime.dominioSimplesDurability ?? (Number(aptitudes.barreira) || 0) + 1 }}/{{ (Number(aptitudes.barreira) || 0) + 1 }}</strong>
+              </span>
+              <button type="button" class="ca-btn-ghost" @click="alterDurability('dominioSimplesActive', 'dominioSimplesDurability', -1)">-</button>
+              <button type="button" class="ca-btn-ghost" @click="alterDurability('dominioSimplesActive', 'dominioSimplesDurability', 1)">+</button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'cesta-oca-de-vime'" class="sv-apt-controls">
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.cestaOcaActive }"
+                @click="activateDurabilityAptitude('cestaOcaActive', 'cestaOcaDurability', 3, 'Cesta Oca de Vime')"
+              >
+                {{ aptitudeRuntime.cestaOcaActive ? 'Ativa' : 'Ativar (-3 PE)' }}
+              </button>
+              <span class="sv-ctrl-meta">
+                Durab: <strong>{{ aptitudeRuntime.cestaOcaDurability ?? (Number(aptitudes.barreira) || 0) + 1 }}/{{ (Number(aptitudes.barreira) || 0) + 1 }}</strong>
+              </span>
+              <button type="button" class="ca-btn-ghost" @click="alterDurability('cestaOcaActive', 'cestaOcaDurability', -1)">-</button>
+              <button type="button" class="ca-btn-ghost" @click="alterDurability('cestaOcaActive', 'cestaOcaDurability', 1)">+</button>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'tecnicas-de-barreira' || apt.aptitudeId === 'paredes-resistentes'" class="sv-barrier-box">
+              <div class="sv-apt-controls">
+                <button type="button" class="btn-use-tech" @click="erectBarrierWall">
+                  + Parede (-1 PE · {{ wallMaxHp }} PV)
+                </button>
+                <span class="sv-ctrl-meta">{{ (aptitudeRuntime.barreiraWalls || []).length }}/6 paredes</span>
+              </div>
+              <div v-if="(aptitudeRuntime.barreiraWalls || []).length > 0" class="sv-walls-list">
+                <div v-for="(wall, wIdx) in aptitudeRuntime.barreiraWalls" :key="wall.id" class="sv-wall-row">
+                  <span>Parede {{ wIdx + 1 }}: <strong>{{ wall.hp }}/{{ wall.maxHp }} PV</strong></span>
+                  <div class="vital-buttons">
+                    <button type="button" class="ca-btn-ghost" @click="alterWallHp(wall.id, -5)">-5</button>
+                    <button type="button" class="ca-btn-ghost" @click="alterWallHp(wall.id, -1)">-1</button>
+                    <button type="button" class="ca-btn-ghost" @click="alterWallHp(wall.id, 5)">+5</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div v-else-if="apt.aptitudeId === 'raio-negro' || apt.aptitudeId === 'abencoado-pelas-faiscas-negras'" class="sv-apt-controls">
+              <span class="sv-ctrl-meta">Consciência: <strong>{{ aptitudeRuntime.conscienciaAbsolutaStacks || 0 }}/{{ maxKokusenStacks }}</strong></span>
+              <button
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.conscienciaAbsolutaStacks = Math.max(0, (aptitudeRuntime.conscienciaAbsolutaStacks || 0) - 1); emitSheetUpdateDebounced()"
+              >
+                -
+              </button>
+              <button
+                type="button"
+                class="ca-btn-ghost"
+                @click="aptitudeRuntime.conscienciaAbsolutaStacks = Math.min(maxKokusenStacks, (aptitudeRuntime.conscienciaAbsolutaStacks || 0) + 1); emitSheetUpdateDebounced()"
+              >
+                +
+              </button>
+              <button
+                v-if="apt.aptitudeId === 'abencoado-pelas-faiscas-negras'"
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.posKokusenCenaActive }"
+                @click="toggleRuntimeFlag('posKokusenCenaActive', 0, 'Pós-Kokusen')"
+              >
+                {{ aptitudeRuntime.posKokusenCenaActive ? 'Pós-Kokusen ON' : 'Ativar Pós-Kokusen' }}
+              </button>
+            </div>
+
+            <div v-else-if="getSheetAptitudeAction(apt.aptitudeId)" class="ft-actions">
               <button type="button" class="btn-use-tech" @click="activateAptitude(apt)">
                 {{ getSheetAptitudeAction(apt.aptitudeId)?.buttonLabel }}
               </button>
@@ -1452,7 +3934,7 @@ const emitSheetUpdateDebounced = debounce(() => {
         </div>
 
         <div v-else class="empty-note" style="margin-bottom: 1.75rem;">
-          Nenhuma aptidão amaldiçoada selecionada. Clique em "Editar Ficha" para escolher aptidões na aba 6.
+          Nenhuma aptidão amaldiçoada selecionada. Clique em "Editar Ficha" para escolher aptidões na aba 7.
         </div>
       </div>
 
@@ -1464,23 +3946,41 @@ const emitSheetUpdateDebounced = debounce(() => {
         Personagens com <strong>Restrição Celestial</strong> utilizam artes marciais e ferramentas amaldiçoadas alimentadas por <strong>Estamina</strong>.
       </div>
 
-      <div v-else-if="sheet.techniques && sheet.techniques.length > 0" class="full-tech-grid">
-        <div v-for="tech in sheet.techniques" :key="tech.id" class="full-tech-card">
+      <div v-else-if="localTechniques.length > 0" class="full-tech-grid">
+        <div v-for="tech in localTechniques" :key="tech.id" class="full-tech-card">
           <div class="ft-header">
             <div>
               <span class="ft-name">{{ tech.name }}</span>
               <span class="ft-action-badge">{{ tech.actionType }}</span>
             </div>
-            <span class="ft-cost">{{ tech.peCost }} PE</span>
+            <span class="ft-cost">
+              {{ getTechniqueProfile(tech).effectivePeCost }} PE
+              <template v-if="getTechniqueProfile(tech).dcDelta > 0"> · +{{ getTechniqueProfile(tech).dcDelta }} CD</template>
+            </span>
           </div>
           <div class="ft-meta">
             <span>Alcance: {{ tech.range }}</span>
-            <span v-if="tech.damageDice">· Dano: <strong>{{ tech.damageDice }}</strong></span>
+            <span v-if="tech.damageDice">
+              · Dano: <strong>{{ tech.damageDice }}<template v-if="getTechniqueProfile(tech).extraDice.length > 0"> + {{ getTechniqueProfile(tech).extraDice.join(' + ') }}</template><template v-if="getTechniqueProfile(tech).flatDamageDelta !== 0"> {{ getTechniqueProfile(tech).flatDamageDelta > 0 ? '+' : '-' }} {{ Math.abs(getTechniqueProfile(tech).flatDamageDelta) }}</template></strong>
+              ({{ getTechniqueProfile(tech).effectiveDamageType }})
+            </span>
+          </div>
+          <div v-if="tech.damageDice" class="sv-apt-inline-row">
+            <span class="sv-inline-lbl">Elemento/Tipo:</span>
+            <select v-model="tech.damageType" class="ca-select" @change="emitSheetUpdateDebounced()">
+              <option :value="undefined">Padrão (Energético)</option>
+              <option v-for="dt in TECHNIQUE_DAMAGE_TYPES" :key="dt" :value="dt">{{ dt }}</option>
+            </select>
+          </div>
+          <div v-if="getTechniqueProfile(tech).activeChips.length > 0" class="sv-combat-chips">
+            <span v-for="chip in getTechniqueProfile(tech).activeChips" :key="chip.key" class="sv-combat-chip">
+              ⚡ {{ chip.label }}
+            </span>
           </div>
           <p class="ft-desc">{{ tech.description }}</p>
           <div class="ft-actions">
             <button type="button" class="btn-use-tech" @click="useTechnique(tech)">
-              Lançar Feitiço (-{{ tech.peCost }} PE)
+              Lançar Feitiço (-{{ getTechniqueProfile(tech).effectivePeCost }} PE)
             </button>
             <button type="button" class="btn-details" @click="selectedTechModal = tech">
               Pop-up Detalhado
@@ -1545,6 +4045,14 @@ const emitSheetUpdateDebounced = debounce(() => {
           <h2 class="sub-tab-title">Perícias & Testes de Atributo (p. 284)</h2>
           <p class="sub-tab-desc">Clique sobre qualquer perícia para realizar a rolagem de 1d20 + bônus calculado.</p>
         </div>
+        <div v-if="aptitudeRuntime.estimuloMuscularSkillPe || specRuntime.versatilidadeSuporteActive" class="sv-combat-chips">
+          <div v-if="aptitudeRuntime.estimuloMuscularSkillPe" class="sv-combat-chip">
+            ⚡ Estímulo Muscular armado: +{{ aptitudeRuntime.estimuloMuscularSkillPe * (hasAptitude('estimulo-muscular-avancado') ? 2 : 1) }} na próxima perícia
+          </div>
+          <div v-if="specRuntime.versatilidadeSuporteActive" class="sv-combat-chip">
+            ⚡ Versatilidade ativa: próxima perícia destreinada conta como Treinada
+          </div>
+        </div>
       </div>
 
       <div class="skills-interactive-grid">
@@ -1560,6 +4068,22 @@ const emitSheetUpdateDebounced = debounce(() => {
             <span class="sk-training-tag">
               {{ sk.training }} · {{ sk.attribute.toUpperCase() }}
               <template v-if="sk.otherBonus"> · Outros: {{ sk.otherBonus > 0 ? `+${sk.otherBonus}` : sk.otherBonus }}</template>
+            </span>
+            <div v-if="sk.name === 'Furtividade' && hasAptitude('aura-controlada')" class="sk-apt-row" @click.stop>
+              <button
+                type="button"
+                class="ca-toggle-btn"
+                :class="{ on: aptitudeRuntime.auraControladaFullNext }"
+                @click="armAuraControladaFull"
+              >
+                {{ aptitudeRuntime.auraControladaFullNext ? `AU Completo (+${Number(aptitudes.aura) || 0}) ON` : `1 PE → +${Number(aptitudes.aura) || 0}` }}
+              </button>
+            </div>
+            <span v-else-if="sk.name === 'Atletismo' && hasAptitude('aura-de-contencao')" class="sk-apt-hint">
+              Agarrar: +{{ Math.floor((Number(aptitudes.aura) || 0) / 2) }}
+            </span>
+            <span v-else-if="sk.name === 'Percepção' && hasAptitude('leitura-rapida-de-energia')" class="sk-apt-hint">
+              +{{ Number(aptitudes.controleLeitura) || 0 }} vs Auras
             </span>
           </div>
           <div class="sk-right-actions">
@@ -1609,7 +4133,7 @@ const emitSheetUpdateDebounced = debounce(() => {
         </div>
         <div class="sv-inv-card">
           <span class="sv-inv-lbl">Redução de Dano (RD)</span>
-          <span class="sv-inv-val">{{ sheet.status.damageReduction }}</span>
+          <span class="sv-inv-val">{{ totalDisplayRd }}</span>
           <span class="sv-inv-sub">Inclui escudos e passivas ativas</span>
         </div>
       </div>
@@ -1821,7 +4345,7 @@ const emitSheetUpdateDebounced = debounce(() => {
         <div class="tech-modal-props">
           <div class="prop-badge">
             <span>Custo:</span>
-            <strong>{{ selectedTechModal.peCost }} {{ sheet.build.isRestricted ? 'Estamina' : 'PE' }}</strong>
+            <strong>{{ getTechniqueProfile(selectedTechModal).effectivePeCost }} {{ sheet.build.isRestricted ? 'Estamina' : 'PE' }}</strong>
           </div>
           <div class="prop-badge">
             <span>Alcance:</span>
@@ -1829,7 +4353,19 @@ const emitSheetUpdateDebounced = debounce(() => {
           </div>
           <div v-if="selectedTechModal.damageDice" class="prop-badge">
             <span>Dano / Dados:</span>
-            <strong>{{ selectedTechModal.damageDice }}</strong>
+            <strong>
+              {{ selectedTechModal.damageDice }}
+              <template v-if="getTechniqueProfile(selectedTechModal).extraDice.length > 0">
+                + {{ getTechniqueProfile(selectedTechModal).extraDice.join(' + ') }}
+              </template>
+              <template v-if="getTechniqueProfile(selectedTechModal).flatDamageDelta !== 0">
+                {{ getTechniqueProfile(selectedTechModal).flatDamageDelta > 0 ? '+' : '-' }} {{ Math.abs(getTechniqueProfile(selectedTechModal).flatDamageDelta) }}
+              </template>
+            </strong>
+          </div>
+          <div v-if="getTechniqueProfile(selectedTechModal).dcDelta > 0" class="prop-badge">
+            <span>Bônus de CD:</span>
+            <strong>+{{ getTechniqueProfile(selectedTechModal).dcDelta }} CD</strong>
           </div>
         </div>
 
@@ -1844,7 +4380,7 @@ const emitSheetUpdateDebounced = debounce(() => {
             class="btn-use-tech"
             @click="useTechnique(selectedTechModal); selectedTechModal = null;"
           >
-            Executar Técnica (-{{ selectedTechModal.peCost }} {{ sheet.build.isRestricted ? 'Estamina' : 'PE' }})
+            Executar Técnica (-{{ getTechniqueProfile(selectedTechModal).effectivePeCost }} {{ sheet.build.isRestricted ? 'Estamina' : 'PE' }})
           </button>
           <button type="button" class="btn-cancel" @click="selectedTechModal = null">
             Fechar
@@ -3876,5 +6412,375 @@ const emitSheetUpdateDebounced = debounce(() => {
   color: var(--color-text-subtle);
   margin: 0;
   font-style: italic;
+}
+
+/* Automated Aptitudes Combat & Sheet UI */
+.temp-hp-pill {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: 5px;
+  padding: 0.1rem 0.45rem;
+  margin-left: 0.45rem;
+}
+
+.temp-hp-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.temp-hp-lbl {
+  font-size: 0.76rem;
+  color: var(--color-text-muted);
+}
+
+.temp-hp-lbl strong {
+  color: #6ee7b7;
+}
+
+.btn-vital-mini {
+  padding: 0.15rem 0.45rem;
+  font-size: 0.72rem;
+}
+
+.rd-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-top: 0.55rem;
+}
+
+.rd-chip {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  border-radius: 5px;
+  padding: 0.14rem 0.48rem;
+}
+
+.rd-chip-apt {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.combat-apt-panel {
+  background: var(--color-bg-base);
+  border: 1px solid rgba(168, 85, 247, 0.35);
+  border-radius: 10px;
+  padding: 1rem 1.15rem;
+  margin-bottom: 1.5rem;
+}
+
+.combat-apt-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.85rem;
+}
+
+.combat-apt-title {
+  font-size: 0.92rem;
+  font-weight: 800;
+  color: #f3e8ff;
+}
+
+.combat-apt-sub {
+  font-size: 0.76rem;
+  color: var(--color-text-muted);
+}
+
+.combat-apt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 0.65rem;
+}
+
+.combat-apt-chip-box {
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.6rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.combat-apt-chip-box.active-passive {
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.ca-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.ca-name {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+}
+
+.ca-detail {
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.ca-armed-badge {
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 4px;
+  padding: 0.1rem 0.4rem;
+}
+
+.ca-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.ca-num-input {
+  width: 52px;
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-main);
+  border-radius: 5px;
+  padding: 0.22rem 0.35rem;
+  font-size: 0.78rem;
+  text-align: center;
+}
+
+.ca-select {
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-main);
+  border-radius: 5px;
+  padding: 0.24rem 0.45rem;
+  font-size: 0.75rem;
+  max-width: 170px;
+}
+
+.ca-btn {
+  background: var(--color-accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 5px;
+  padding: 0.26rem 0.55rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ca-btn-ghost {
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 5px;
+  padding: 0.22rem 0.5rem;
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ca-toggle-btn {
+  background: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 5px;
+  padding: 0.22rem 0.55rem;
+  font-size: 0.73rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ca-toggle-btn.on {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #6ee7b7;
+}
+
+.ca-count {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--color-text-main);
+  min-width: 34px;
+  text-align: center;
+}
+
+.ca-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+
+.sv-combat-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.55rem;
+}
+
+.sv-combat-chip {
+  font-size: 0.71rem;
+  font-weight: 700;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 4px;
+  padding: 0.14rem 0.45rem;
+}
+
+.btn-wp-kokusen {
+  background: linear-gradient(135deg, #991b1b, #3b0764);
+  border: 1px solid rgba(244, 63, 94, 0.55);
+  color: #fecdd3;
+  border-radius: 6px;
+  padding: 0.45rem 0.7rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-wp-kokusen:hover {
+  filter: brightness(1.15);
+}
+
+.sv-apt-header-btns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.sv-apt-inline-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  margin-bottom: 0.45rem;
+}
+
+.sv-inline-lbl {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--color-text-subtle);
+}
+
+.sv-apt-auto-note {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.25);
+  border-radius: 5px;
+  padding: 0.32rem 0.55rem;
+  margin-top: auto;
+}
+
+.sv-apt-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: auto;
+  padding-top: 0.45rem;
+}
+
+.sv-ctrl-meta {
+  font-size: 0.74rem;
+  color: var(--color-text-muted);
+}
+
+.sv-ctrl-meta strong {
+  color: #bae6fd;
+}
+
+.sv-barrier-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  margin-top: auto;
+  padding-top: 0.45rem;
+}
+
+.sv-walls-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.sv-wall-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.4rem;
+  background: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 5px;
+  padding: 0.28rem 0.5rem;
+  font-size: 0.75rem;
+  color: var(--color-text-muted);
+}
+
+.sk-apt-row {
+  margin-top: 0.3rem;
+}
+
+.sk-apt-hint {
+  font-size: 0.7rem;
+  color: #7dd3fc;
+  margin-top: 0.15rem;
+}
+
+.attr-spec-note {
+  font-size: 0.65rem;
+  color: #7dd3fc;
+  font-weight: 700;
+  margin-top: 0.15rem;
+}
+
+.sa-spec-bonus {
+  color: #7dd3fc;
+  font-weight: 800;
+  margin-left: 0.25rem;
+}
+
+.rd-chip-spec {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.12);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.combat-spec-panel {
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.combat-spec-title {
+  color: #bae6fd;
+  display: block;
+}
+
+.combat-spec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
 }
 </style>
