@@ -5,24 +5,146 @@ export function calculateModifier(score: number): number {
   return Math.floor(((Number(score) || 10) - 10) / 2);
 }
 
+export const MIN_LEVEL = 1;
+export const MAX_LEVEL = 20;
+export const MAX_EXPERIENCE = 10_000_000;
+
+export interface ExperienceLevelEntry {
+  level: number;
+  requiredXp: number;
+  trainingBonus: number;
+  grade: string;
+}
+
+export interface ExperienceProgress {
+  currentLevel: number;
+  currentXp: number;
+  currentLevelXp: number;
+  nextLevel: number | null;
+  nextLevelXp: number;
+  isMaxLevel: boolean;
+  eligibleLevel: number;
+  canLevelUp: boolean;
+  levelsPending: number;
+  missingXp: number;
+  surplusXp: number;
+  progressPercent: number;
+  nextTrainingBonus: number;
+  nextGrade: string;
+  trainingBonusIncreases: boolean;
+  gradeChanges: boolean;
+}
+
+// Tabela oficial de Experiência (Nível 1 a 20)
+export const EXPERIENCE_TABLE: ExperienceLevelEntry[] = [
+  { level: 1, requiredXp: 0, trainingBonus: 2, grade: 'Quarto Grau' },
+  { level: 2, requiredXp: 1000, trainingBonus: 2, grade: 'Quarto Grau' },
+  { level: 3, requiredXp: 3000, trainingBonus: 2, grade: 'Quarto Grau' },
+  { level: 4, requiredXp: 6000, trainingBonus: 2, grade: 'Quarto Grau' },
+  { level: 5, requiredXp: 10000, trainingBonus: 3, grade: 'Terceiro Grau' },
+  { level: 6, requiredXp: 15000, trainingBonus: 3, grade: 'Terceiro Grau' },
+  { level: 7, requiredXp: 21000, trainingBonus: 3, grade: 'Terceiro Grau' },
+  { level: 8, requiredXp: 28000, trainingBonus: 3, grade: 'Terceiro Grau' },
+  { level: 9, requiredXp: 36000, trainingBonus: 4, grade: 'Segundo Grau' },
+  { level: 10, requiredXp: 45000, trainingBonus: 4, grade: 'Segundo Grau' },
+  { level: 11, requiredXp: 55000, trainingBonus: 4, grade: 'Segundo Grau' },
+  { level: 12, requiredXp: 66000, trainingBonus: 4, grade: 'Segundo Grau' },
+  { level: 13, requiredXp: 78000, trainingBonus: 5, grade: 'Primeiro Grau' },
+  { level: 14, requiredXp: 91000, trainingBonus: 5, grade: 'Primeiro Grau' },
+  { level: 15, requiredXp: 105000, trainingBonus: 5, grade: 'Primeiro Grau' },
+  { level: 16, requiredXp: 120000, trainingBonus: 5, grade: 'Primeiro Grau' },
+  { level: 17, requiredXp: 136000, trainingBonus: 6, grade: 'Grau Especial' },
+  { level: 18, requiredXp: 153000, trainingBonus: 6, grade: 'Grau Especial' },
+  { level: 19, requiredXp: 171000, trainingBonus: 6, grade: 'Grau Especial' },
+  { level: 20, requiredXp: 190000, trainingBonus: 6, grade: 'Grau Especial' }
+];
+
+export function clampLevel(level: number): number {
+  const n = Number(level);
+  if (!Number.isFinite(n)) return MIN_LEVEL;
+  return Math.max(MIN_LEVEL, Math.min(MAX_LEVEL, Math.floor(n)));
+}
+
+export function getLevelEntry(level: number): ExperienceLevelEntry {
+  return EXPERIENCE_TABLE[clampLevel(level) - 1];
+}
+
+export function getXpForLevel(level: number): number {
+  return getLevelEntry(level).requiredXp;
+}
+
+export function getLevelForXp(experience: number): number {
+  const xp = Number.isFinite(Number(experience)) ? Math.max(0, Math.floor(Number(experience))) : 0;
+  let matched = MIN_LEVEL;
+  for (const row of EXPERIENCE_TABLE) {
+    if (xp >= row.requiredXp) {
+      matched = row.level;
+    } else {
+      break;
+    }
+  }
+  return matched;
+}
+
+export function getExperienceProgress(level: number, experience: number): ExperienceProgress {
+  const currentLevel = clampLevel(level);
+  const currentEntry = getLevelEntry(currentLevel);
+  const currentXp = Number.isFinite(Number(experience))
+    ? Math.max(0, Math.min(MAX_EXPERIENCE, Math.floor(Number(experience))))
+    : currentEntry.requiredXp;
+  const isMaxLevel = currentLevel >= MAX_LEVEL;
+  const nextEntry = isMaxLevel ? null : getLevelEntry(currentLevel + 1);
+  const eligibleLevel = getLevelForXp(currentXp);
+  const eligibleEntry = getLevelEntry(eligibleLevel);
+  const canLevelUp = eligibleLevel > currentLevel;
+  const levelsPending = Math.max(0, eligibleLevel - currentLevel);
+  const nextLevelXp = nextEntry ? nextEntry.requiredXp : currentEntry.requiredXp;
+  const missingXp = nextEntry ? Math.max(0, nextEntry.requiredXp - currentXp) : 0;
+  const surplusXp = canLevelUp ? Math.max(0, currentXp - eligibleEntry.requiredXp) : 0;
+
+  let progressPercent = 100;
+  if (!isMaxLevel && nextEntry) {
+    const span = Math.max(1, nextEntry.requiredXp - currentEntry.requiredXp);
+    progressPercent = Math.max(0, Math.min(100, ((currentXp - currentEntry.requiredXp) / span) * 100));
+  }
+
+  return {
+    currentLevel,
+    currentXp,
+    currentLevelXp: currentEntry.requiredXp,
+    nextLevel: nextEntry ? nextEntry.level : null,
+    nextLevelXp,
+    isMaxLevel,
+    eligibleLevel,
+    canLevelUp,
+    levelsPending,
+    missingXp,
+    surplusXp,
+    progressPercent,
+    nextTrainingBonus: canLevelUp ? eligibleEntry.trainingBonus : (nextEntry?.trainingBonus ?? currentEntry.trainingBonus),
+    nextGrade: canLevelUp ? eligibleEntry.grade : (nextEntry?.grade ?? currentEntry.grade),
+    trainingBonusIncreases: canLevelUp
+      ? eligibleEntry.trainingBonus > currentEntry.trainingBonus
+      : Boolean(nextEntry && nextEntry.trainingBonus > currentEntry.trainingBonus),
+    gradeChanges: canLevelUp
+      ? eligibleEntry.grade !== currentEntry.grade
+      : Boolean(nextEntry && nextEntry.grade !== currentEntry.grade)
+  };
+}
+
+export function formatXp(value: number): string {
+  const safe = Number.isFinite(Number(value)) ? Math.max(0, Math.floor(Number(value))) : 0;
+  return safe.toLocaleString('pt-BR');
+}
+
 // Bônus de Treinamento oficial por Nível (p. 48)
 export function calculateTrainingBonus(level: number): number {
-  const lvl = Math.max(1, Math.min(20, Math.floor(level)));
-  if (lvl <= 4) return 2;
-  if (lvl <= 8) return 3;
-  if (lvl <= 12) return 4;
-  if (lvl <= 16) return 5;
-  return 6;
+  return getLevelEntry(level).trainingBonus;
 }
 
 // Graus oficiais de feiticeiro por nível
 export function calculateGrade(level: number): string {
-  const lvl = Math.max(1, Math.min(20, Math.floor(level)));
-  if (lvl <= 4) return 'Quarto Grau';
-  if (lvl <= 8) return 'Terceiro Grau';
-  if (lvl <= 12) return 'Segundo Grau';
-  if (lvl <= 16) return 'Primeiro Grau';
-  return 'Grau Especial';
+  return getLevelEntry(level).grade;
 }
 
 export function calculateVitals(
@@ -153,20 +275,15 @@ export function calculateSkillBonus(
   return mod + trainingVal + other;
 }
 
-// Bônus de Teste de Resistência (Salvaguarda): Modificador de Atributo + (Treinado: BT / Mestre: BT + ⌊BT/2⌋) + Outros
+// Bônus de Teste de Resistência (Salvaguarda): Modificador de Atributo + (se treinado: BT) + Outros
 export function calculateSavingThrowBonus(
   attributeScore: number,
   isTrained: boolean,
   trainingBonus: number,
-  otherBonus: number = 0,
-  isMaster: boolean = false
+  otherBonus: number = 0
 ): number {
   const mod = calculateModifier(attributeScore);
-  const bt = isMaster
-    ? trainingBonus + Math.floor(trainingBonus / 2)
-    : isTrained
-      ? trainingBonus
-      : 0;
+  const bt = isTrained ? trainingBonus : 0;
   const other = Number(otherBonus) || 0;
   return mod + bt + other;
 }

@@ -277,7 +277,6 @@ export interface SelectedTalent {
   category: 'geral' | 'origem';
   summary: string;
   selectedOption?: string;
-  secondaryOption?: string;
   notes?: string;
 }
 

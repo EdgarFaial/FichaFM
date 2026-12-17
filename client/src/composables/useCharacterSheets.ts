@@ -3,11 +3,30 @@ import { ref } from 'vue';
 import type { CharacterSheet } from '../types/character';
 import { api } from '../services/api';
 
+export interface XpUpdatePayload {
+  amount?: number;
+  experience?: number;
+}
+
+export interface XpUpdateResponse {
+  ficha: CharacterSheet;
+  currentLevel: number;
+  currentXp: number;
+  currentLevelXp: number;
+  nextLevel: number | null;
+  nextLevelXp: number;
+  isMaxLevel: boolean;
+  eligibleLevel: number;
+  canLevelUp: boolean;
+  levelsPending: number;
+  missingXp: number;
+}
+
 /**
  * Composable que encapsula o CRUD de fichas contra a API.
  * Uso no componente pai (App.vue ou layout raiz):
  *
- *   const { characters, loading, saving, error, load, create, update, remove } = useCharacterSheets();
+ *   const { characters, loading, saving, error, load, create, update, updateExperience, remove } = useCharacterSheets();
  */
 export function useCharacterSheets() {
   const characters = ref<CharacterSheet[]>([]);
@@ -60,11 +79,27 @@ export function useCharacterSheets() {
     }
   }
 
+  async function updateExperience(id: string, payload: XpUpdatePayload): Promise<XpUpdateResponse | null> {
+    saving.value = true;
+    error.value = null;
+    try {
+      const result = await api.patch<XpUpdateResponse>(`/fichas/${encodeURIComponent(id)}/xp`, payload);
+      const idx = characters.value.findIndex(c => c.id === id);
+      if (idx !== -1) characters.value[idx] = result.ficha;
+      return result;
+    } catch (e) {
+      error.value = (e as Error).message;
+      return null;
+    } finally {
+      saving.value = false;
+    }
+  }
+
   async function remove(id: string): Promise<boolean> {
     saving.value = true;
     error.value = null;
     try {
-      await api.delete<void>(`/fichas/${id}`);
+      await api.delete<void>(`/fichas/${encodeURIComponent(id)}`);
       characters.value = characters.value.filter(c => c.id !== id);
       return true;
     } catch (e) {
@@ -75,5 +110,5 @@ export function useCharacterSheets() {
     }
   }
 
-  return { characters, loading, saving, error, load, create, update, remove };
+  return { characters, loading, saving, error, load, create, update, updateExperience, remove };
 }

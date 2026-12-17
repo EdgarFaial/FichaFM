@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import type { 
   CharacterSheet, 
   Skill,
@@ -92,8 +92,16 @@ import {
   calculateSavingThrowBonus,
   calculateSaveDC,
   calculateWeaponAttackBonus,
-  calculateWeaponDamageBonus
+  calculateWeaponDamageBonus,
+  clampLevel,
+  getXpForLevel,
+  getExperienceProgress,
+  formatXp,
+  MIN_LEVEL,
+  MAX_LEVEL,
+  MAX_EXPERIENCE
 } from '../utils/characterCalculations';
+import ExperienceTableModal from './ExperienceTableModal.vue';
 import {
   resolveSpecializationProfile,
   resolveSpecWeaponProfile,
@@ -113,6 +121,7 @@ const emit = defineEmits<{
 }>();
 
 const activeTab = ref<'pessoal' | 'origem' | 'habilidades_spec' | 'atributos' | 'pericias' | 'armas' | 'tecnicas' | 'talentos' | 'inventario'>('pessoal');
+const validationError = ref<string | null>(null);
 
 // Personal Info (#12)
 const name = ref(props.initialData?.personal.name || '');
@@ -168,8 +177,65 @@ const handleAvatarUpload = (event: Event) => {
 };
 
 // Progression (#11)
-const level = ref(props.initialData?.progression.level || 1);
-const experience = ref(props.initialData?.progression.experience || 0);
+const initialLevel = clampLevel(props.initialData?.progression.level || 1);
+const level = ref(initialLevel);
+const experience = ref(
+  typeof props.initialData?.progression.experience === 'number' &&
+    Number.isFinite(props.initialData.progression.experience)
+    ? Math.max(0, Math.floor(props.initialData.progression.experience))
+    : getXpForLevel(initialLevel)
+);
+const showXpTable = ref(false);
+const xpAddAmount = ref<number | string>('');
+const xpSyncNotice = ref<string | null>(null);
+const EDITOR_XP_PRESETS = [100, 250, 500, 1000];
+
+const editorXpProgress = computed(() =>
+  getExperienceProgress(Number(level.value), Number(experience.value) || 0)
+);
+
+watch(level, (newRaw, oldRaw) => {
+  const nextLvl = clampLevel(newRaw);
+  const prevLvl = clampLevel(oldRaw);
+  if (nextLvl === prevLvl) return;
+
+  const currentXp = Number.isFinite(Number(experience.value))
+    ? Math.max(0, Math.floor(Number(experience.value)))
+    : 0;
+  const prevMinXp = getXpForLevel(prevLvl);
+  const nextMinXp = getXpForLevel(nextLvl);
+
+  if (nextLvl > prevLvl && currentXp < nextMinXp) {
+    experience.value = nextMinXp;
+    xpSyncNotice.value = `XP atualizado automaticamente para ${formatXp(nextMinXp)} XP (Nível ${nextLvl}).`;
+  } else if (currentXp === prevMinXp) {
+    experience.value = nextMinXp;
+    xpSyncNotice.value = `XP sincronizado para ${formatXp(nextMinXp)} XP (Nível ${nextLvl}).`;
+  } else {
+    xpSyncNotice.value = null;
+  }
+});
+
+const stepLevel = (delta: number) => {
+  level.value = clampLevel(Number(level.value) + delta);
+};
+
+const addEditorXp = (rawAmount: number) => {
+  const amount = Math.floor(Number(rawAmount));
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  const currentXp = Number.isFinite(Number(experience.value))
+    ? Math.max(0, Math.floor(Number(experience.value)))
+    : 0;
+  experience.value = Math.min(MAX_EXPERIENCE, currentXp + amount);
+  xpAddAmount.value = '';
+  xpSyncNotice.value = null;
+};
+
+const applyEditorLevelUp = (targetLevel: number) => {
+  const nextLvl = clampLevel(targetLevel);
+  if (nextLvl <= Number(level.value)) return;
+  level.value = nextLvl;
+};
 
 // Build & Origins (#13)
 const selectedOriginId = ref(
@@ -1393,9 +1459,10 @@ const filteredInventoryCatalog = computed<CatalogEntry[]>(() => {
 const handleSave = () => {
   if (!name.value.trim()) {
     activeTab.value = 'pessoal';
-    alert('Por favor, informe ao menos o Nome do Personagem.');
+    validationError.value = 'Por favor, informe ao menos o Nome do Personagem.';
     return;
   }
+  validationError.value = null;
 
   const originObj = OFFICIAL_ORIGINS.find(o => o.id === selectedOriginId.value) || OFFICIAL_ORIGINS[0];
   const specObj = isRestricted.value 
@@ -1428,9 +1495,9 @@ const handleSave = () => {
       avatarUrl: avatarUrl.value
     },
     progression: {
-      level: Number(level.value),
+      level: clampLevel(Number(level.value)),
       grade: calculatedGrade.value,
-      experience: Number(experience.value),
+      experience: Math.max(0, Math.min(MAX_EXPERIENCE, Math.floor(Number(experience.value) || 0))),
       trainingBonus: calculatedTrainingBonus.value
     },
     build: {
@@ -1509,8 +1576,8 @@ const handleSave = () => {
         </button>
       </div>
     </div>
-        <div v-if="saveError" class="editor-error-banner">
-      <strong>Erro ao salvar:</strong> {{ saveError }}
+    <div v-if="saveError || validationError" class="editor-error-banner">
+      <strong>Erro ao salvar:</strong> {{ saveError || validationError }}
     </div>
     <!-- Stepper / Tabs -->
     <div class="creator-tabs">
@@ -2393,7 +2460,32 @@ const handleSave = () => {
       <!-- Progression (#11) -->
       <div class="progression-box">
         <div class="form-group">
-          <label class="field-label">Nível do Personagem: <strong>Nível {{ level }}</strong></label>
+          <div class="progression-level-header">
+            <label class="field-label">Nível do Personagem: <strong>Nível {{ level }}</strong></label>
+            <div class="progression-level-actions">
+              <button
+                type="button"
+                class="btn-prog-step"
+                :disabled="Number(level) <= MIN_LEVEL"
+                aria-label="Diminuir nível"
+                @click="stepLevel(-1)"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                class="btn-prog-step"
+                :disabled="Number(level) >= MAX_LEVEL"
+                aria-label="Aumentar nível"
+                @click="stepLevel(1)"
+              >
+                +
+              </button>
+              <button type="button" class="btn-prog-table" @click="showXpTable = true">
+                Tabela de XP
+              </button>
+            </div>
+          </div>
           <input v-model.number="level" type="range" min="1" max="20" class="range-slider" />
         </div>
 
@@ -2408,8 +2500,81 @@ const handleSave = () => {
           </div>
           <div class="metric-card">
             <span class="metric-label">Pontos de Experiência (XP)</span>
-            <input v-model.number="experience" type="number" min="0" class="field-input-sm" />
+            <input v-model.number="experience" type="number" min="0" :max="MAX_EXPERIENCE" step="1" class="field-input-sm" />
+            <span class="metric-sub-hint">
+              Mínimo Nível {{ level }}: {{ formatXp(editorXpProgress.currentLevelXp) }} XP
+            </span>
           </div>
+        </div>
+
+        <div class="prog-xp-bar-wrap">
+          <div class="prog-xp-track">
+            <div
+              class="prog-xp-fill"
+              :class="{ 'is-ready': editorXpProgress.canLevelUp }"
+              :style="{ width: `${editorXpProgress.progressPercent}%` }"
+            ></div>
+          </div>
+          <div class="prog-xp-caption">
+            <span v-if="editorXpProgress.isMaxLevel">Nível máximo alcançado (20).</span>
+            <span v-else-if="editorXpProgress.canLevelUp" class="text-xp-ready">
+              {{ formatXp(editorXpProgress.currentXp) }} XP acumulados — pronto para o Nível {{ editorXpProgress.eligibleLevel }}!
+            </span>
+            <span v-else>
+              {{ formatXp(editorXpProgress.currentXp) }} / {{ formatXp(editorXpProgress.nextLevelXp) }} XP
+              (faltam {{ formatXp(editorXpProgress.missingXp) }} XP para o Nível {{ editorXpProgress.nextLevel }})
+            </span>
+            <span v-if="xpSyncNotice" class="prog-xp-sync-note">{{ xpSyncNotice }}</span>
+          </div>
+        </div>
+
+        <div class="prog-xp-add-row">
+          <input
+            v-model="xpAddAmount"
+            type="number"
+            min="1"
+            :max="MAX_EXPERIENCE"
+            step="1"
+            placeholder="Somar XP (ex: 500)"
+            class="field-input-sm prog-xp-input"
+            aria-label="Adicionar pontos de XP"
+            @keydown.enter.prevent="addEditorXp(Number(xpAddAmount))"
+          />
+          <button
+            type="button"
+            class="btn-prog-add"
+            :disabled="!Number(xpAddAmount) || Number(xpAddAmount) <= 0"
+            @click="addEditorXp(Number(xpAddAmount))"
+          >
+            + Adicionar XP
+          </button>
+          <div class="prog-xp-presets">
+            <button
+              v-for="preset in EDITOR_XP_PRESETS"
+              :key="preset"
+              type="button"
+              class="btn-prog-preset"
+              @click="addEditorXp(preset)"
+            >
+              +{{ formatXp(preset) }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="editorXpProgress.canLevelUp" class="prog-levelup-alert" role="alert">
+          <div>
+            <strong>XP suficiente para subir de nível!</strong>
+            <span>
+              Este personagem já tem {{ formatXp(editorXpProgress.currentXp) }} XP e pode avançar do Nível {{ level }} para o Nível {{ editorXpProgress.eligibleLevel }}.
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn-prog-levelup"
+            @click="applyEditorLevelUp(editorXpProgress.eligibleLevel)"
+          >
+            Subir para o Nível {{ editorXpProgress.eligibleLevel }}
+          </button>
         </div>
       </div>
 
@@ -4071,6 +4236,13 @@ const handleSave = () => {
         </button>
       </div>
     </section>
+
+    <ExperienceTableModal
+      :open="showXpTable"
+      :current-level="Number(level)"
+      :current-xp="Number(experience) || 0"
+      @close="showXpTable = false"
+    />
   </div>
 </template>
 
@@ -6516,5 +6688,204 @@ const handleSave = () => {
   flex-wrap: wrap;
   gap: 0.5rem;
   margin-top: 0.35rem;
+}
+
+/* Progression XP controls */
+.progression-level-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.progression-level-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.btn-prog-step {
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border-hover);
+  color: var(--color-text-main);
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-prog-step:hover:not(:disabled) {
+  border-color: var(--color-accent);
+}
+
+.btn-prog-step:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-prog-table {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border-hover);
+  color: var(--color-text-main);
+  border-radius: 6px;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-prog-table:hover {
+  border-color: var(--color-accent);
+}
+
+.metric-sub-hint {
+  display: block;
+  margin-top: 0.3rem;
+  font-size: 0.7rem;
+  color: var(--color-text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.prog-xp-bar-wrap {
+  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.prog-xp-track {
+  width: 100%;
+  height: 8px;
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.prog-xp-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #9333ea, #e11d48);
+  transition: width 0.2s ease;
+}
+
+.prog-xp-fill.is-ready {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.prog-xp-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.text-xp-ready {
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.prog-xp-sync-note {
+  color: #6ee7b7;
+  font-size: 0.75rem;
+}
+
+.prog-xp-add-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
+}
+
+.prog-xp-input {
+  width: 170px;
+  padding: 0.4rem 0.65rem;
+}
+
+.btn-prog-add {
+  background-color: var(--color-accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 0.42rem 0.85rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-prog-add:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
+}
+
+.btn-prog-add:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.prog-xp-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.btn-prog-preset {
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 5px;
+  padding: 0.3rem 0.55rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.btn-prog-preset:hover {
+  color: var(--color-text-main);
+  border-color: var(--color-border-hover);
+}
+
+.prog-levelup-alert {
+  margin-top: 0.9rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.75rem 0.95rem;
+  border-radius: 8px;
+  background-color: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fef3c7;
+  font-size: 0.82rem;
+}
+
+.prog-levelup-alert strong {
+  display: block;
+  color: #fbbf24;
+  margin-bottom: 0.1rem;
+}
+
+.btn-prog-levelup {
+  background-color: #d97706;
+  color: #ffffff;
+  border: 1px solid #f59e0b;
+  border-radius: 6px;
+  padding: 0.45rem 0.9rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-prog-levelup:hover {
+  background-color: #b45309;
 }
 </style>

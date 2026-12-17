@@ -1,6 +1,35 @@
 const mongoose = require('mongoose');
 const { randomUUID } = require('crypto');
 const User = require('./user');
+const {
+    MAX_XP,
+    sanitizeXp,
+    evaluateProgression,
+    normalizeProgression
+} = require('./experienceTable');
+
+function toPlainFicha(ficha) {
+    if (!ficha || typeof ficha !== 'object') return ficha;
+    return typeof ficha.toObject === 'function' ? ficha.toObject() : { ...ficha };
+}
+
+function stripUnsafeKeys(obj) {
+    const clean = {};
+    for (const [key, val] of Object.entries(obj || {})) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype' || key.startsWith('$')) continue;
+        clean[key] = val;
+    }
+    return clean;
+}
+
+function withNormalizedProgression(ficha, previousProgression = null) {
+    const plain = toPlainFicha(ficha);
+    if (!plain) return plain;
+    return {
+        ...plain,
+        progression: normalizeProgression(plain.progression, previousProgression)
+    };
+}
 
 // In-memory store used automatically when MongoDB is offline
 const memoryUsersById = new Map();
@@ -119,11 +148,11 @@ class userService {
     async listarFichas(userId) {
         if (!isDbConnected()) {
             const user = getOrCreateMemoryUser(userId);
-            return user.fichas || [];
+            return (user.fichas || []).map(f => withNormalizedProgression(f));
         }
         const user = await User.findById(userId).lean();
         if (!user) throw new Error("Usuário não encontrado");
-        return user.fichas || [];
+        return (user.fichas || []).map(f => withNormalizedProgression(f));
     }
 
     /** Busca uma ficha específica pelo id */
@@ -131,41 +160,49 @@ class userService {
         if (!isDbConnected()) {
             const user = memoryUsersById.get(userId);
             if (!user) return null;
-            return (user.fichas || []).find(f => f.id === fichaId) || null;
+            const found = (user.fichas || []).find(f => f.id === fichaId) || null;
+            return found ? withNormalizedProgression(found) : null;
         }
         const user = await User.findById(userId).lean();
         if (!user) return null;
-        return (user.fichas || []).find(f => f.id === fichaId) || null;
+        const found = (user.fichas || []).find(f => f.id === fichaId) || null;
+        return found ? withNormalizedProgression(found) : null;
     }
 
     /** Adiciona uma nova ficha */
     async adicionarFicha(userId, ficha) {
+        const normalizada = withNormalizedProgression(stripUnsafeKeys(ficha));
         if (!isDbConnected()) {
             const user = getOrCreateMemoryUser(userId);
-            user.fichas.push(ficha);
-            return ficha;
+            user.fichas.push(normalizada);
+            return normalizada;
         }
         const user = await User.findByIdAndUpdate(
             userId,
-            { $push: { fichas: ficha } },
+            { $push: { fichas: normalizada } },
             { new: true }
         );
         if (!user) throw new Error("Usuário não encontrado");
-        return ficha;
+        return normalizada;
     }
 
     /** Atualiza uma ficha, preservando id/userId/createdAt */
     async atualizarFicha(userId, fichaId, dados) {
+        const safeDados = stripUnsafeKeys(dados);
         if (!isDbConnected()) {
             const user = memoryUsersById.get(userId);
             if (!user) return null;
             const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
             if (idx === -1) return null;
 
-            const atual = user.fichas[idx];
+            const atual = toPlainFicha(user.fichas[idx]);
+            const mergedProgression = safeDados.progression !== undefined
+                ? { ...(atual.progression || {}), ...stripUnsafeKeys(safeDados.progression) }
+                : atual.progression;
             const atualizada = {
                 ...atual,
-                ...dados,
+                ...safeDados,
+                progression: normalizeProgression(mergedProgression, atual.progression),
                 id: fichaId,
                 userId: atual.userId,
                 createdAt: atual.createdAt,
@@ -181,10 +218,14 @@ class userService {
         const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
         if (idx === -1) return null;
 
-        const atual = user.fichas[idx];
+        const atual = toPlainFicha(user.fichas[idx]);
+        const mergedProgression = safeDados.progression !== undefined
+            ? { ...(atual.progression || {}), ...stripUnsafeKeys(safeDados.progression) }
+            : atual.progression;
         const atualizada = {
             ...atual,
-            ...dados,
+            ...safeDados,
+            progression: normalizeProgression(mergedProgression, atual.progression),
             id: fichaId,                 // id imutável
             userId: atual.userId,        // dono imutável
             createdAt: atual.createdAt,  // criação imutável
@@ -192,9 +233,57 @@ class userService {
         };
 
         user.fichas[idx] = atualizada;
-        user.markModified('fichas'); // necessário por ser array de Object (Mixed)
+        user.markModified('fichas');
         await user.save();
         return atualizada;
+    }
+
+    /** Adiciona ou define o XP de uma ficha e avalia se há nível disponível */
+    async atualizarExperiencia(userId, fichaId, { amount, experience }) {
+        const applyXp = (atualRaw) => {
+            const atual = withNormalizedProgression(atualRaw);
+            const currentXp = sanitizeXp(atual.progression.experience, 0);
+            const nextXp = amount !== undefined
+                ? Math.max(0, Math.min(MAX_XP, currentXp + amount))
+                : sanitizeXp(experience, currentXp);
+
+            const atualizada = {
+                ...atual,
+                progression: normalizeProgression({
+                    ...atual.progression,
+                    experience: nextXp
+                }),
+                updatedAt: new Date().toISOString()
+            };
+
+            return {
+                ficha: atualizada,
+                summary: evaluateProgression(atualizada.progression.level, nextXp)
+            };
+        };
+
+        if (!isDbConnected()) {
+            const user = memoryUsersById.get(userId);
+            if (!user) return null;
+            const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
+            if (idx === -1) return null;
+
+            const result = applyXp(user.fichas[idx]);
+            user.fichas[idx] = result.ficha;
+            return result;
+        }
+
+        const user = await User.findById(userId);
+        if (!user) return null;
+
+        const idx = (user.fichas || []).findIndex(f => f.id === fichaId);
+        if (idx === -1) return null;
+
+        const result = applyXp(user.fichas[idx]);
+        user.fichas[idx] = result.ficha;
+        user.markModified('fichas');
+        await user.save();
+        return result;
     }
 
     /** Remove uma ficha */

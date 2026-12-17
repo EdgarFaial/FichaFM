@@ -1,6 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const { randomUUID } = crypto;
+const { MIN_LEVEL, MAX_LEVEL, MAX_XP, parseFiniteInteger } = require('./experienceTable');
 
 class UserController {
     constructor(UserService, JwtService) {
@@ -23,6 +24,7 @@ class UserController {
         this.router.get   ("/fichas/:fichaId",     auth, this.buscarFicha.bind(this));
         this.router.post  ("/fichas",              auth, this.criarFicha.bind(this));
         this.router.put   ("/fichas/:fichaId",     auth, this.atualizarFicha.bind(this));
+        this.router.patch ("/fichas/:fichaId/xp",  auth, this.atualizarXp.bind(this));
         this.router.delete("/fichas/:fichaId",     auth, this.removerFicha.bind(this));
     }
 
@@ -282,11 +284,39 @@ class UserController {
         return req.user?.id || req.user?._id || null;
     }
 
+    _isValidFichaId(fichaId) {
+        return typeof fichaId === 'string' && fichaId.trim().length > 0 && fichaId.length <= 128;
+    }
+
+    _validarProgressao(progression) {
+        if (!progression || typeof progression !== 'object' || Array.isArray(progression)) {
+            return 'Campo progression inválido.';
+        }
+        if (progression.level !== undefined) {
+            const lvl = parseFiniteInteger(progression.level);
+            if (lvl === null || lvl < MIN_LEVEL || lvl > MAX_LEVEL) {
+                return `O nível deve ser um número inteiro entre ${MIN_LEVEL} e ${MAX_LEVEL}.`;
+            }
+        }
+        if (progression.experience !== undefined) {
+            const xp = parseFiniteInteger(progression.experience);
+            if (xp === null || xp < 0 || xp > MAX_XP) {
+                return `O XP deve ser um número inteiro entre 0 e ${MAX_XP}.`;
+            }
+        }
+        if (progression.trainingBonus !== undefined) {
+            if (typeof progression.trainingBonus !== 'number' || !Number.isFinite(progression.trainingBonus)) {
+                return 'Bônus de treinamento inválido.';
+            }
+        }
+        return null;
+    }
+
     _validarCorpoFicha(body) {
         if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
         // Campos mínimos obrigatórios pelo contrato do CharacterSheet
-        if (!body.personal || typeof body.personal !== 'object') return false;
-        if (!body.progression || typeof body.progression !== 'object') return false;
+        if (!body.personal || typeof body.personal !== 'object' || Array.isArray(body.personal)) return false;
+        if (!body.progression || typeof body.progression !== 'object' || Array.isArray(body.progression)) return false;
         return true;
     }
 
@@ -306,14 +336,16 @@ class UserController {
     /** GET /fichas/:fichaId -> busca uma ficha específica */
     async buscarFicha(req, resp) {
         const userId = this._getUserId(req);
+        if (!userId) return resp.status(401).json({ message: "Usuário não autenticado" });
         const { fichaId } = req.params;
+        if (!this._isValidFichaId(fichaId)) return resp.status(400).json({ message: "Identificador de ficha inválido" });
 
         try {
             const ficha = await this.UserService.buscarFicha(userId, fichaId);
             if (!ficha) return resp.status(404).json({ message: "Ficha não encontrada" });
             return resp.status(200).json(ficha);
         } catch (e) {
-            return resp.status(500).json({ message: "Erro ao buscar ficha: " + e.message });
+            return resp.status(500).json({ message: "Erro ao buscar ficha" });
         }
     }
 
@@ -328,30 +360,45 @@ class UserController {
             });
         }
 
+        const progressionError = this._validarProgressao(req.body.progression);
+        if (progressionError) {
+            return resp.status(400).json({ message: progressionError });
+        }
+
         const agora = new Date().toISOString();
+        const requestedId = this._isValidFichaId(req.body.id) ? req.body.id : randomUUID();
         const novaFicha = {
             ...req.body,
-            id: req.body.id || randomUUID(),
+            id: requestedId,
             userId,
-            createdAt: req.body.createdAt || agora,
+            createdAt: typeof req.body.createdAt === 'string' ? req.body.createdAt : agora,
             updatedAt: agora
         };
 
         try {
-            await this.UserService.adicionarFicha(userId, novaFicha);
-            return resp.status(201).json(novaFicha);
+            const salva = await this.UserService.adicionarFicha(userId, novaFicha);
+            return resp.status(201).json(salva);
         } catch (e) {
-            return resp.status(500).json({ message: "Erro ao criar ficha: " + e.message });
+            return resp.status(500).json({ message: "Erro ao criar ficha" });
         }
     }
 
     /** PUT /fichas/:fichaId -> atualiza uma ficha existente */
     async atualizarFicha(req, resp) {
         const userId = this._getUserId(req);
+        if (!userId) return resp.status(401).json({ message: "Usuário não autenticado" });
         const { fichaId } = req.params;
+        if (!this._isValidFichaId(fichaId)) return resp.status(400).json({ message: "Identificador de ficha inválido" });
 
         if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
             return resp.status(400).json({ message: "Dados da ficha inválidos" });
+        }
+
+        if (req.body.progression !== undefined) {
+            const progressionError = this._validarProgressao(req.body.progression);
+            if (progressionError) {
+                return resp.status(400).json({ message: progressionError });
+            }
         }
 
         try {
@@ -359,21 +406,67 @@ class UserController {
             if (!atualizada) return resp.status(404).json({ message: "Ficha não encontrada" });
             return resp.status(200).json(atualizada);
         } catch (e) {
-            return resp.status(500).json({ message: "Erro ao atualizar ficha: " + e.message });
+            return resp.status(500).json({ message: "Erro ao atualizar ficha" });
+        }
+    }
+
+    /** PATCH /fichas/:fichaId/xp -> adiciona ou define o XP do personagem */
+    async atualizarXp(req, resp) {
+        const userId = this._getUserId(req);
+        if (!userId) return resp.status(401).json({ message: "Usuário não autenticado" });
+        const { fichaId } = req.params;
+        if (!this._isValidFichaId(fichaId)) return resp.status(400).json({ message: "Identificador de ficha inválido" });
+
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+            return resp.status(400).json({ message: "Payload de XP inválido" });
+        }
+
+        const hasAmount = req.body.amount !== undefined;
+        const hasExperience = req.body.experience !== undefined;
+        if (hasAmount === hasExperience) {
+            return resp.status(400).json({ message: "Informe apenas 'amount' ou 'experience'." });
+        }
+
+        const payload = {};
+        if (hasAmount) {
+            const amount = parseFiniteInteger(req.body.amount);
+            if (amount === null || amount === 0 || Math.abs(amount) > MAX_XP) {
+                return resp.status(400).json({ message: `Informe uma quantidade inteira de XP válida (até ${MAX_XP}).` });
+            }
+            payload.amount = amount;
+        } else {
+            const experience = parseFiniteInteger(req.body.experience);
+            if (experience === null || experience < 0 || experience > MAX_XP) {
+                return resp.status(400).json({ message: `O XP deve ser um número inteiro entre 0 e ${MAX_XP}.` });
+            }
+            payload.experience = experience;
+        }
+
+        try {
+            const result = await this.UserService.atualizarExperiencia(userId, fichaId, payload);
+            if (!result) return resp.status(404).json({ message: "Ficha não encontrada" });
+            return resp.status(200).json({
+                ficha: result.ficha,
+                ...result.summary
+            });
+        } catch (e) {
+            return resp.status(500).json({ message: "Erro ao atualizar XP da ficha" });
         }
     }
 
     /** DELETE /fichas/:fichaId -> remove uma ficha do usuário */
     async removerFicha(req, resp) {
         const userId = this._getUserId(req);
+        if (!userId) return resp.status(401).json({ message: "Usuário não autenticado" });
         const { fichaId } = req.params;
+        if (!this._isValidFichaId(fichaId)) return resp.status(400).json({ message: "Identificador de ficha inválido" });
 
         try {
             const removida = await this.UserService.removerFicha(userId, fichaId);
             if (!removida) return resp.status(404).json({ message: "Ficha não encontrada" });
             return resp.status(204).send();
         } catch (e) {
-            return resp.status(500).json({ message: "Erro ao remover ficha: " + e.message });
+            return resp.status(500).json({ message: "Erro ao remover ficha" });
         }
     }
 }

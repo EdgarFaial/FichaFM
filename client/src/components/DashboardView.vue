@@ -1,6 +1,12 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import type { CharacterSheet } from '../types/character';
-import { calculateModifier } from '../utils/characterCalculations';
+import {
+  calculateModifier,
+  formatXp,
+  getExperienceProgress,
+  getXpForLevel
+} from '../utils/characterCalculations';
 
 defineProps<{
   userEmail: string;
@@ -17,9 +23,14 @@ const emit = defineEmits<{
   (e: 'refresh'): void;     // ← NOVO
 }>();
 
-const handleDelete = (id: string, name: string) => {
-  if (confirm(`Deseja realmente excluir a ficha de "${name}"?`)) {
+const confirmingDeleteId = ref<string | null>(null);
+
+const handleDelete = (id: string) => {
+  if (confirmingDeleteId.value === id) {
+    confirmingDeleteId.value = null;
     emit('delete-character', id);
+  } else {
+    confirmingDeleteId.value = id;
   }
 };
 </script>
@@ -98,6 +109,32 @@ const handleDelete = (id: string, name: string) => {
           <strong>Especialização:</strong> {{ char.build.specialization }}
         </div>
 
+        <div class="char-xp-line">
+          <div class="char-xp-header">
+            <span class="char-xp-text">
+              <strong>XP:</strong>
+              {{ formatXp(getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).currentXp) }}
+              <template v-if="!getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).isMaxLevel">
+                / {{ formatXp(getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).nextLevelXp) }}
+              </template>
+              <template v-else>· Máx</template>
+            </span>
+            <span
+              v-if="getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).canLevelUp"
+              class="char-xp-ready"
+            >
+              ↑ Subir para Nível {{ getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).eligibleLevel }}
+            </span>
+          </div>
+          <div class="char-xp-track">
+            <div
+              class="char-xp-fill"
+              :class="{ 'is-ready': getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).canLevelUp }"
+              :style="{ width: `${getExperienceProgress(char.progression.level, char.progression.experience ?? getXpForLevel(char.progression.level)).progressPercent}%` }"
+            ></div>
+          </div>
+        </div>
+
         <!-- Quick Status KPIs -->
         <div class="char-kpis-grid">
           <div class="kpi-pill">
@@ -132,9 +169,15 @@ const handleDelete = (id: string, name: string) => {
 
         <!-- Card Actions -->
         <div class="char-card-actions">
-          <button type="button" class="btn-open-sheet" :disabled="loading" @click="emit('open-character', char)">Abrir Ficha</button>
-          <button type="button" class="btn-edit-sheet" :disabled="loading" @click="emit('edit-character', char)">Editar</button>
-          <button type="button" class="btn-del-sheet" :disabled="loading" @click="handleDelete(char.id, char.personal.name)" title="Excluir ficha">Excluir</button>
+          <template v-if="confirmingDeleteId === char.id">
+            <button type="button" class="btn-del-sheet" :disabled="loading" @click="handleDelete(char.id)">Confirmar exclusão</button>
+            <button type="button" class="btn-edit-sheet" :disabled="loading" @click="confirmingDeleteId = null">Cancelar</button>
+          </template>
+          <template v-else>
+            <button type="button" class="btn-open-sheet" :disabled="loading" @click="emit('open-character', char)">Abrir Ficha</button>
+            <button type="button" class="btn-edit-sheet" :disabled="loading" @click="emit('edit-character', char)">Editar</button>
+            <button type="button" class="btn-del-sheet" :disabled="loading" @click="handleDelete(char.id)" title="Excluir ficha">Excluir</button>
+          </template>
         </div>
       </article>
     </div>
@@ -462,4 +505,44 @@ const handleDelete = (id: string, name: string) => {
 }
 
 button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.char-xp-line {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.char-xp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.char-xp-ready {
+  color: #fbbf24;
+  font-weight: 700;
+  font-size: 0.74rem;
+}
+
+.char-xp-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  overflow: hidden;
+}
+
+.char-xp-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #9333ea, #e11d48);
+}
+
+.char-xp-fill.is-ready {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
 </style>

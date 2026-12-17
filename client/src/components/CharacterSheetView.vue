@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue';
+import { ref, computed, watch, nextTick, onUnmounted } from 'vue';
 import type {
   CharacterSheet,
   Technique,
@@ -57,17 +57,31 @@ import {
 } from '../data/equipment';
 import { 
   calculateModifier, 
+  calculateTrainingBonus,
+  calculateGrade,
+  calculateVitals,
   calculateSkillBonus,
   calculateSavingThrowBonus,
   calculateSaveDC,
   calculateWeaponAttackBonus,
-  calculateWeaponDamageBonus
+  calculateWeaponDamageBonus,
+  clampLevel,
+  getXpForLevel,
+  getExperienceProgress,
+  formatXp,
+  MAX_LEVEL,
+  MAX_EXPERIENCE
 } from '../utils/characterCalculations';
+import type { XpUpdatePayload, XpUpdateResponse } from '../composables/useCharacterSheets';
+import ExperienceTableModal from './ExperienceTableModal.vue';
+import CharacterSheetPrint, { type PrintSheetSummary } from './CharacterSheetPrint.vue';
 import { useDiceRoller } from '../composables/useDiceRoller';
 
 const props = defineProps<{
   sheet: CharacterSheet;
   isSaving?: boolean;   // ← NOVO
+  saveError?: string | null;
+  saveXp?: (payload: XpUpdatePayload) => Promise<XpUpdateResponse | null>;
 }>();
 
 const emit = defineEmits<{
@@ -80,6 +94,11 @@ const emit = defineEmits<{
 const currentHp = ref(props.sheet.status.currentHp);
 const tempHp = ref(props.sheet.status.tempHp || 0);
 const currentPe = ref(props.sheet.status.currentPe);
+const localExperience = ref(
+  typeof props.sheet.progression.experience === 'number' && Number.isFinite(props.sheet.progression.experience)
+    ? props.sheet.progression.experience
+    : getXpForLevel(props.sheet.progression.level)
+);
 const aptitudes = ref<AptitudeLevels>({
   ...DEFAULT_APTITUDE_LEVELS,
   ...(props.sheet.aptitudes || {})
@@ -109,6 +128,10 @@ watch(
     currentHp.value = next.status.currentHp;
     tempHp.value = next.status.tempHp || 0;
     currentPe.value = next.status.currentPe;
+    localExperience.value =
+      typeof next.progression.experience === 'number' && Number.isFinite(next.progression.experience)
+        ? next.progression.experience
+        : getXpForLevel(next.progression.level);
     aptitudes.value = {
       ...DEFAULT_APTITUDE_LEVELS,
       ...(next.aptitudes || {})
@@ -196,6 +219,25 @@ const setAptitudeLevel = (key: AptitudeCategoryKey, lvl: number) => {
 
 const actionNotice = ref<string | null>(null);
 const showDomainRulesSheet = ref(false);
+const showXpTable = ref(false);
+const xpInput = ref<number | string>('');
+const xpError = ref<string | null>(null);
+const xpFeedback = ref<string | null>(null);
+const isUpdatingXp = ref(false);
+const XP_QUICK_AMOUNTS = [100, 250, 500, 1000];
+
+interface LevelUpAlertState {
+  fromLevel: number;
+  toLevel: number;
+  currentXp: number;
+  requiredXp: number;
+  addedAmount: number;
+  fromBt: number;
+  toBt: number;
+  fromGrade: string;
+  toGrade: string;
+}
+const levelUpAlert = ref<LevelUpAlertState | null>(null);
 
 const triggerActionNotice = (msg: string) => {
   actionNotice.value = msg;
@@ -1843,12 +1885,26 @@ const addQuickCustomItem = () => {
   emitSheetUpdateDebounced();
 };
 
-function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): T {
+type DebouncedFn<T extends (...args: any[]) => void> = T & { cancel: () => boolean };
+
+function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): DebouncedFn<T> {
   let t: ReturnType<typeof setTimeout> | null = null;
-  return ((...args: Parameters<T>) => {
+  const wrapped = ((...args: Parameters<T>) => {
     if (t) clearTimeout(t);
-    t = setTimeout(() => fn(...args), ms);
-  }) as T;
+    t = setTimeout(() => {
+      t = null;
+      fn(...args);
+    }, ms);
+  }) as DebouncedFn<T>;
+  wrapped.cancel = () => {
+    if (t) {
+      clearTimeout(t);
+      t = null;
+      return true;
+    }
+    return false;
+  };
+  return wrapped;
 }
 
 const emitSheetUpdateDebounced = debounce(() => {
@@ -1890,6 +1946,10 @@ const emitSheetUpdateDebounced = debounce(() => {
 
   emit('update-sheet', {
     ...props.sheet,
+    progression: {
+      ...props.sheet.progression,
+      experience: localExperience.value
+    },
     aptitudes: { ...aptitudes.value },
     selectedAptitudes: localSelectedAptitudes.value,
     techniques: localTechniques.value,
@@ -1911,6 +1971,534 @@ const emitSheetUpdateDebounced = debounce(() => {
   });
 }, 400);
 
+// Experiência (XP) & Evolução de Nível
+const xpProgress = computed(() =>
+  getExperienceProgress(props.sheet.progression.level, localExperience.value)
+);
+
+const setXpFeedback = (msg: string) => {
+  xpFeedback.value = msg;
+  setTimeout(() => {
+    if (xpFeedback.value === msg) xpFeedback.value = null;
+  }, 5500);
+};
+
+const applyXpAmount = async (rawAmount: number) => {
+  xpError.value = null;
+  xpFeedback.value = null;
+
+  const parsed = Number(rawAmount);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed === 0) {
+    xpError.value = 'Informe um número inteiro de XP maior que zero.';
+    return;
+  }
+  if (Math.abs(parsed) > MAX_EXPERIENCE) {
+    xpError.value = `A quantidade máxima por operação é ${formatXp(MAX_EXPERIENCE)} XP.`;
+    return;
+  }
+  if (parsed < 0 && localExperience.value <= 0) {
+    xpError.value = 'O personagem já está com 0 XP.';
+    return;
+  }
+
+  const prevLevel = props.sheet.progression.level;
+  const prevBt = props.sheet.progression.trainingBonus;
+  const prevGrade = props.sheet.progression.grade;
+  const pendingHp = currentHp.value;
+  const pendingTempHp = tempHp.value;
+  const pendingPe = currentPe.value;
+  const hadPendingDebounce = emitSheetUpdateDebounced.cancel();
+
+  isUpdatingXp.value = true;
+  try {
+    let nextXp = Math.max(0, Math.min(MAX_EXPERIENCE, localExperience.value + parsed));
+    let canLevelUp = false;
+    let eligibleLevel = prevLevel;
+
+    if (props.saveXp) {
+      const result = await props.saveXp({ amount: parsed });
+      if (!result) {
+        xpError.value = props.saveError || 'Não foi possível salvar o XP no servidor.';
+        if (hadPendingDebounce) emitSheetUpdateDebounced();
+        return;
+      }
+      nextXp = result.currentXp;
+      canLevelUp = result.canLevelUp;
+      eligibleLevel = result.eligibleLevel;
+    } else {
+      localExperience.value = nextXp;
+      const summary = getExperienceProgress(prevLevel, nextXp);
+      canLevelUp = summary.canLevelUp;
+      eligibleLevel = summary.eligibleLevel;
+      emit('update-sheet', {
+        ...props.sheet,
+        progression: {
+          ...props.sheet.progression,
+          experience: nextXp
+        }
+      });
+    }
+
+    localExperience.value = nextXp;
+    xpInput.value = '';
+
+    if (hadPendingDebounce) {
+      currentHp.value = pendingHp;
+      tempHp.value = pendingTempHp;
+      currentPe.value = pendingPe;
+      emitSheetUpdateDebounced();
+    }
+
+    if (parsed > 0) {
+      setXpFeedback(`+${formatXp(parsed)} XP salvos! Total atual: ${formatXp(nextXp)} XP.`);
+      if (canLevelUp && eligibleLevel > prevLevel) {
+        levelUpAlert.value = {
+          fromLevel: prevLevel,
+          toLevel: eligibleLevel,
+          currentXp: nextXp,
+          requiredXp: getXpForLevel(eligibleLevel),
+          addedAmount: parsed,
+          fromBt: prevBt,
+          toBt: calculateTrainingBonus(eligibleLevel),
+          fromGrade: prevGrade,
+          toGrade: calculateGrade(eligibleLevel)
+        };
+      }
+    } else {
+      setXpFeedback(`${formatXp(Math.abs(parsed))} XP removidos. Total atual: ${formatXp(nextXp)} XP.`);
+      if (levelUpAlert.value && eligibleLevel <= prevLevel) {
+        levelUpAlert.value = null;
+      }
+    }
+  } finally {
+    isUpdatingXp.value = false;
+  }
+};
+
+const handleAddXpSubmit = () => {
+  const amount = Math.floor(Number(xpInput.value));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    xpError.value = 'Digite quantos pontos de XP deseja adicionar (ex: 500).';
+    return;
+  }
+  applyXpAmount(amount);
+};
+
+const handleRemoveXpSubmit = () => {
+  const amount = Math.floor(Number(xpInput.value));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    xpError.value = 'Digite quantos pontos de XP deseja remover.';
+    return;
+  }
+  applyXpAmount(-amount);
+};
+
+const handleLevelUp = (targetLevel: number) => {
+  xpError.value = null;
+  const currentLevel = props.sheet.progression.level;
+  const nextLevel = clampLevel(targetLevel);
+  if (nextLevel <= currentLevel || nextLevel > MAX_LEVEL) return;
+
+  emitSheetUpdateDebounced.cancel();
+
+  const nextTrainingBonus = calculateTrainingBonus(nextLevel);
+  const nextGrade = calculateGrade(nextLevel);
+  const minXpForLevel = getXpForLevel(nextLevel);
+  const previousXp = localExperience.value;
+  // Ao subir de nível, o XP é atualizado automaticamente para o mínimo do nível correspondente
+  const nextExperience = Math.max(previousXp, minXpForLevel);
+  const xpWasSynced = nextExperience > previousXp;
+
+  const nextSpecProfile = resolveSpecializationProfile(
+    {
+      level: nextLevel,
+      trainingBonus: nextTrainingBonus,
+      specializationId: effectiveSpecId.value,
+      isRestricted: props.sheet.build.isRestricted,
+      attributes: props.sheet.attributes,
+      selectedAbilities: props.sheet.specializationAbilities || [],
+      choices: props.sheet.specializationChoices,
+      weapons: localWeapons.value,
+      inventory: localInventory.value,
+      skills: props.sheet.skills
+    },
+    {}
+  );
+
+  const eff = nextSpecProfile.effectiveAttributes;
+  const effModFor = calculateModifier(eff.forca);
+  const effModDes = calculateModifier(eff.destreza);
+  const effModCon = calculateModifier(eff.constituicao);
+
+  const base = calculateVitals(
+    nextLevel,
+    effectiveSpecId.value,
+    eff.forca,
+    eff.destreza,
+    eff.constituicao,
+    eff.inteligencia,
+    eff.sabedoria,
+    eff.presenca,
+    props.sheet.build.isRestricted
+  );
+
+  let hpSwapDelta = 0;
+  if (nextSpecProfile.swapConForHpAttr) {
+    const altMod = calculateModifier(eff[nextSpecProfile.swapConForHpAttr]);
+    const cappedAlt =
+      nextSpecProfile.hpAttrCap !== null ? Math.min(nextSpecProfile.hpAttrCap, altMod) : altMod;
+    hpSwapDelta = nextLevel * (cappedAlt - effModCon);
+  }
+
+  const sheetTalents = props.sheet.talents || [];
+  const hasRobustez = sheetTalents.some(t => t.talentId === 'robustez-aprimorada');
+  const hasMobilidade = sheetTalents.some(t => t.talentId === 'tecnicas-de-mobilidade');
+  const hasReacaoRapida = sheetTalents.some(t => t.talentId === 'tecnicas-de-reacao-rapida');
+  const hasAtencaoInfalivel = sheetTalents.some(t => t.talentId === 'atencao-infalivel');
+  const hasAuraMacica =
+    !props.sheet.build.isRestricted &&
+    localSelectedAptitudes.value.some(a => a.aptitudeId === 'aura-macica');
+  const hasRaioNegro =
+    !props.sheet.build.isRestricted &&
+    localSelectedAptitudes.value.some(a => a.aptitudeId === 'raio-negro');
+  const nextAuraLevel = Math.min(
+    5,
+    (Number(aptitudes.value.aura) || 0) + (nextSpecProfile.aptitudeLevelBonuses.aura || 0)
+  );
+  const auraMacicaBonus = hasAuraMacica ? nextAuraLevel : 0;
+  const raioNegroPeBonus = hasRaioNegro ? nextLevel : 0;
+  const equipBonus = equippedEffects.value;
+  const overload = overloadState.value;
+  const defSwapDelta = nextSpecProfile.defense.useForInDefense ? effModFor - effModDes : 0;
+
+  const nextMaxHp = Math.max(
+    1,
+    base.maxHp +
+      (hasRobustez ? nextLevel : 0) +
+      equipBonus.maxHpBonus +
+      nextSpecProfile.maxHpDelta +
+      hpSwapDelta
+  );
+  const nextMaxPe = Math.max(0, base.maxPe + raioNegroPeBonus + nextSpecProfile.maxPeDelta);
+  const nextDefense = Math.max(
+    0,
+    base.defense +
+      equipBonus.defenseBonus +
+      overload.defensePenalty +
+      auraMacicaBonus +
+      defSwapDelta +
+      nextSpecProfile.defense.defenseBonus
+  );
+  const nextMovement = Math.max(
+    0,
+    base.movement + (hasMobilidade ? 3 : 0) + overload.movementPenalty + nextSpecProfile.movementDelta
+  );
+  const nextRd = Math.max(
+    0,
+    base.damageReduction + equipBonus.rdBonus + nextSpecProfile.defense.generalRd
+  );
+  const nextInitiative = base.initiative + (hasReacaoRapida ? 5 : 0) + nextSpecProfile.initiativeDelta;
+
+  const percepcaoSkill = (props.sheet.skills || []).find(s => s.name === 'Percepção');
+  const percepcaoBonus = percepcaoSkill
+    ? calculateSkillBonus(eff.sabedoria, percepcaoSkill.training, nextTrainingBonus, percepcaoSkill.otherBonus || 0)
+    : calculateModifier(eff.sabedoria);
+  const nextAttention = 10 + percepcaoBonus + (hasAtencaoInfalivel ? 5 : 0) + nextSpecProfile.attentionDelta;
+
+  const hpGain = nextMaxHp - props.sheet.status.maxHp;
+  const peGain = nextMaxPe - props.sheet.status.maxPe;
+  const nextCurrentHp = Math.max(0, Math.min(nextMaxHp, currentHp.value + hpGain));
+  const nextCurrentPe = Math.max(0, Math.min(nextMaxPe, currentPe.value + peGain));
+
+  localExperience.value = nextExperience;
+  currentHp.value = nextCurrentHp;
+  currentPe.value = nextCurrentPe;
+  levelUpAlert.value = null;
+
+  emit('update-sheet', {
+    ...props.sheet,
+    progression: {
+      level: nextLevel,
+      grade: nextGrade,
+      experience: nextExperience,
+      trainingBonus: nextTrainingBonus
+    },
+    aptitudes: { ...aptitudes.value },
+    selectedAptitudes: localSelectedAptitudes.value,
+    techniques: localTechniques.value,
+    aptitudeRuntime: { ...aptitudeRuntime.value },
+    specRuntime: { ...specRuntime.value },
+    weapons: localWeapons.value,
+    inventory: localInventory.value,
+    status: {
+      ...props.sheet.status,
+      currentHp: nextCurrentHp,
+      maxHp: nextMaxHp,
+      tempHp: tempHp.value,
+      currentPe: nextCurrentPe,
+      maxPe: nextMaxPe,
+      defense: nextDefense,
+      movement: nextMovement,
+      damageReduction: nextRd,
+      soulIntegrity: nextMaxHp,
+      initiative: nextInitiative,
+      attention: nextAttention
+    }
+  });
+
+  if (xpWasSynced) {
+    setXpFeedback(
+      `Personagem avançou para o Nível ${nextLevel}! XP atualizado automaticamente para ${formatXp(nextExperience)} XP.`
+    );
+  } else {
+    setXpFeedback(
+      `Personagem avançou para o Nível ${nextLevel}! (${formatXp(nextExperience)} XP acumulados).`
+    );
+  }
+};
+
+// Impressão da Ficha (ativa CSS dedicado via body.sheet-print-mode e chama window.print)
+const isPrintMode = ref(false);
+const printBlockedHint = ref(false);
+let savedDocumentTitle = '';
+let savedScrollY = 0;
+let printHintTimer: ReturnType<typeof setTimeout> | null = null;
+let activeAfterPrint: (() => void) | null = null;
+
+const clearPendingPrintHooks = () => {
+  if (printHintTimer !== null) {
+    clearTimeout(printHintTimer);
+    printHintTimer = null;
+  }
+  if (activeAfterPrint) {
+    window.removeEventListener('afterprint', activeAfterPrint);
+    activeAfterPrint = null;
+  }
+};
+
+const PRINT_ATTR_META: { attr: AttributeName; abbr: string; label: string }[] = [
+  { attr: 'forca', abbr: 'FOR', label: 'Força' },
+  { attr: 'destreza', abbr: 'DES', label: 'Destreza' },
+  { attr: 'constituicao', abbr: 'CON', label: 'Constituição' },
+  { attr: 'inteligencia', abbr: 'INT', label: 'Inteligência' },
+  { attr: 'sabedoria', abbr: 'SAB', label: 'Sabedoria' },
+  { attr: 'presenca', abbr: 'PRE', label: 'Presença' }
+];
+
+const PRINT_ATTR_ABBR: Record<AttributeName, string> = {
+  forca: 'FOR',
+  destreza: 'DES',
+  constituicao: 'CON',
+  inteligencia: 'INT',
+  sabedoria: 'SAB',
+  presenca: 'PRE'
+};
+
+const formatDamageExpr = (dice: string, bonus: number) => {
+  if (!bonus) return dice;
+  return bonus > 0 ? `${dice} + ${bonus}` : `${dice} - ${Math.abs(bonus)}`;
+};
+
+const printSummary = computed<PrintSheetSummary | null>(() => {
+  if (!isPrintMode.value) return null;
+
+  const attacks = [
+    {
+      id: 'unarmed-print',
+      name: 'Ataque Desarmado',
+      category: 'Desarmado',
+      attackBonus: unarmedAttackBonus.value,
+      damageFormula: formatDamageExpr(
+        unarmedProfile.value.extraDice.length > 0
+          ? `${unarmedProfile.value.effectiveDamageDice} + ${unarmedProfile.value.extraDice.join(' + ')}`
+          : unarmedProfile.value.effectiveDamageDice,
+        unarmedDamageBonus.value
+      ),
+      damageType: unarmedWeaponStub.value.damageType || 'Impacto',
+      critical: unarmedProfile.value.effectiveCritical || '20/x2',
+      range: unarmedWeaponStub.value.range || '1,5m',
+      properties: unarmedWeaponStub.value.properties
+    },
+    ...localWeapons.value.map(w => {
+      const prof = getWeaponProfile(w);
+      return {
+        id: w.id,
+        name: w.name,
+        category: w.category,
+        attackBonus: getWeaponAttackBonus(w),
+        damageFormula: formatDamageExpr(
+          getWeaponDamageDiceFormula(w).replace(/\+/g, ' + '),
+          getWeaponDamageBonus(w)
+        ),
+        damageType: w.damageType,
+        critical: prof.effectiveCritical || w.critical,
+        range: w.range,
+        properties: w.properties,
+        equipped: w.equipped
+      };
+    })
+  ];
+
+  const techniques = localTechniques.value.map(tech => {
+    const prof = getTechniqueProfile(tech);
+    let damageText = '';
+    if (tech.damageDice) {
+      const dicePart = prof.extraDice.length > 0
+        ? `${tech.damageDice} + ${prof.extraDice.join(' + ')}`
+        : tech.damageDice;
+      damageText = formatDamageExpr(dicePart, prof.flatDamageDelta);
+      if (prof.effectiveDamageType || tech.damageType) {
+        damageText += ` (${prof.effectiveDamageType || tech.damageType})`;
+      }
+    }
+    return {
+      id: tech.id,
+      name: tech.name,
+      actionType: tech.actionType,
+      peCost: prof.effectivePeCost,
+      range: tech.range,
+      spellLevel: tech.spellLevel,
+      damageText,
+      dcDelta: prof.dcDelta,
+      description: tech.description
+    };
+  });
+
+  const overloadLabel =
+    overloadState.value.status === 'excedido'
+      ? 'Limite excedido'
+      : overloadState.value.status === 'sobrecarga'
+        ? 'Sobrecarga'
+        : 'Normal';
+
+  return {
+    currentHp: currentHp.value,
+    tempHp: tempHp.value,
+    currentPe: currentPe.value,
+    xpProgress: xpProgress.value,
+    effectiveAttributes: effectiveAttributes.value,
+    defense: totalDisplayDefense.value,
+    movement: totalDisplayMovement.value,
+    attention: totalDisplayAttention.value,
+    initiative: totalDisplayInitiative.value,
+    damageReduction: totalDisplayRd.value,
+    spellSaveDC: spellSaveDC.value,
+    rdNotes: [
+      ...defensiveSummary.value.notes,
+      ...specRuntimeProfile.value.defense.rdNotes
+    ],
+    savingThrows: PRINT_ATTR_META.map(m => ({
+      attr: m.attr,
+      abbr: m.abbr,
+      label: m.label,
+      trained: isSavingThrowTrained(m.attr),
+      bonus: getSavingThrowBonus(m.attr)
+    })),
+    skills: (props.sheet.skills || []).map(sk => ({
+      id: sk.id,
+      name: sk.name,
+      attrAbbr: PRINT_ATTR_ABBR[sk.attribute] || 'FOR',
+      training: sk.training,
+      bonus: getSkillBonus(sk)
+    })),
+    attacks,
+    aptitudes: effectiveAptitudes.value,
+    selectedAptitudes: localSelectedAptitudes.value,
+    specializationAbilities: props.sheet.specializationAbilities || [],
+    talents: props.sheet.talents || [],
+    techniques,
+    bindingVows: props.sheet.bindingVows || [],
+    inventory: localInventory.value,
+    usedSpaces: usedSpaces.value,
+    carryLimit: carryLimit.value,
+    overloadLabel
+  };
+});
+
+const closePrintMode = () => {
+  clearPendingPrintHooks();
+  if (!isPrintMode.value) return;
+  isPrintMode.value = false;
+  printBlockedHint.value = false;
+  document.documentElement.classList.remove('sheet-print-mode');
+  document.body.classList.remove('sheet-print-mode');
+  if (savedDocumentTitle) {
+    document.title = savedDocumentTitle;
+    savedDocumentTitle = '';
+  }
+  window.scrollTo({ top: savedScrollY });
+};
+
+const triggerBrowserPrint = () => {
+  clearPendingPrintHooks();
+  printBlockedHint.value = false;
+  const startedAt = Date.now();
+  const onAfterPrint = () => {
+    clearPendingPrintHooks();
+    // Se a janela de impressão ficou aberta, restaura automaticamente ao fechar
+    if (Date.now() - startedAt > 200) {
+      closePrintMode();
+    } else {
+      printBlockedHint.value = true;
+    }
+  };
+  activeAfterPrint = onAfterPrint;
+  window.addEventListener('afterprint', onAfterPrint, { once: true });
+
+  try {
+    window.print();
+  } catch {
+    clearPendingPrintHooks();
+    printBlockedHint.value = true;
+    return;
+  }
+
+  // Fallback se o navegador/iframe suprimir window.print sem disparar afterprint
+  printHintTimer = setTimeout(() => {
+    printHintTimer = null;
+    if (isPrintMode.value && Date.now() - startedAt >= 400) {
+      printBlockedHint.value = true;
+    }
+  }, 600);
+};
+
+const handlePrintSheet = async () => {
+  if (isPrintMode.value) {
+    triggerBrowserPrint();
+    return;
+  }
+  savedScrollY = window.scrollY;
+  savedDocumentTitle = document.title;
+  const safeName = (props.sheet.personal.name || 'Personagem').trim();
+  document.title = `${safeName} - Ficha FM`;
+
+  // Aplica a classe de impressão e monta a folha formatada antes de abrir o diálogo
+  document.documentElement.classList.add('sheet-print-mode');
+  document.body.classList.add('sheet-print-mode');
+  isPrintMode.value = true;
+  printBlockedHint.value = false;
+
+  await nextTick();
+  window.scrollTo({ top: 0 });
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (isPrintMode.value) {
+        triggerBrowserPrint();
+      }
+    });
+  });
+};
+
+onUnmounted(() => {
+  clearPendingPrintHooks();
+  document.documentElement.classList.remove('sheet-print-mode');
+  document.body.classList.remove('sheet-print-mode');
+  if (savedDocumentTitle) {
+    document.title = savedDocumentTitle;
+    savedDocumentTitle = '';
+  }
+});
+
 
 </script>
 
@@ -1920,6 +2508,7 @@ const emitSheetUpdateDebounced = debounce(() => {
     <div class="sheet-top-bar">
       <button type="button" class="btn-sheet-nav" @click="emit('back')">← Minhas Fichas</button>
       <div class="sheet-top-right">
+        <span v-if="isSaving" class="saving-indicator">Salvando…</span>
         <button type="button" class="btn-sheet-dice" @click="toggleCustomRoller(true)">
           <svg class="d20-mini-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <polygon points="12 2 21 8.5 21 15.5 12 22 3 15.5 3 8.5 12 2" />
@@ -1927,15 +2516,22 @@ const emitSheetUpdateDebounced = debounce(() => {
             <polyline points="3 8.5 12 13 21 8.5" />
             <polyline points="3 15.5 12 13 21 15.5" />
           </svg>
-          Rolador & Histórico
+          Rolador &amp; Histórico
         </button>
-        <button type="button" class="btn-sheet-edit" @click="emit('edit', sheet)">✎ Editar Ficha</button>
-      </div>
-            <div class="sheet-top-right">
-        <span v-if="isSaving" class="saving-indicator">💾 Salvando…</span>
-        <button type="button" class="btn-sheet-dice" @click="toggleCustomRoller(true)">
-          <!-- svg e texto existentes -->
-          Rolador & Histórico
+        <button
+          type="button"
+          class="btn-sheet-print"
+          :disabled="isSaving"
+          title="Imprimir ficha"
+          aria-label="Imprimir ficha"
+          @click="handlePrintSheet"
+        >
+          <svg class="printer-mini-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 6 2 18 2 18 9" />
+            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+            <rect x="6" y="14" width="12" height="8" />
+          </svg>
+          Imprimir
         </button>
         <button type="button" class="btn-sheet-edit" :disabled="isSaving" @click="emit('edit', sheet)">✎ Editar Ficha</button>
       </div>
@@ -2080,6 +2676,144 @@ const emitSheetUpdateDebounced = debounce(() => {
         </div>
       </div>
     </div>
+
+    <!-- Experience (XP) & Level Progression Card -->
+    <section class="xp-dashboard-card" aria-label="Experiência e progressão de nível">
+      <div class="xp-card-top">
+        <div class="xp-card-heading">
+          <span class="vital-title text-xp">EXPERIÊNCIA (XP) · NÍVEL {{ sheet.progression.level }}</span>
+          <span class="xp-numbers">
+            {{ formatXp(xpProgress.currentXp) }}
+            <span v-if="!xpProgress.isMaxLevel" class="xp-numbers-sub">
+              / {{ formatXp(xpProgress.nextLevelXp) }} XP
+            </span>
+            <span v-else class="xp-numbers-sub">XP · Nível Máximo</span>
+          </span>
+        </div>
+
+        <div class="xp-card-header-actions">
+          <button
+            v-if="!xpProgress.isMaxLevel"
+            type="button"
+            class="btn-xp-secondary"
+            :disabled="isSaving || isUpdatingXp"
+            title="Avança 1 nível e ajusta o XP automaticamente para o mínimo correspondente"
+            @click="handleLevelUp(sheet.progression.level + 1)"
+          >
+            ↑ Subir Nível (+1)
+          </button>
+          <button type="button" class="btn-xp-secondary" @click="showXpTable = true">
+            Tabela de XP
+          </button>
+        </div>
+      </div>
+
+      <div class="track-bar xp-track-bar">
+        <div
+          class="fill-bar"
+          :class="xpProgress.canLevelUp ? 'fill-xp-ready' : 'fill-xp'"
+          :style="{ width: `${xpProgress.progressPercent}%` }"
+        ></div>
+      </div>
+
+      <div class="xp-meta-caption">
+        <span v-if="xpProgress.isMaxLevel">
+          Nível máximo (20) alcançado · Bônus de Treinamento +{{ sheet.progression.trainingBonus }}.
+        </span>
+        <span v-else-if="xpProgress.canLevelUp" class="xp-caption-ready">
+          XP suficiente para subir até o <strong>Nível {{ xpProgress.eligibleLevel }}</strong>
+          <template v-if="xpProgress.surplusXp > 0">
+            ({{ formatXp(xpProgress.surplusXp) }} XP excedentes mantidos)
+          </template>
+          .
+        </span>
+        <span v-else>
+          Faltam <strong>{{ formatXp(xpProgress.missingXp) }} XP</strong> para o Nível {{ xpProgress.nextLevel }}
+          <template v-if="xpProgress.trainingBonusIncreases">
+            (BT sobe para +{{ xpProgress.nextTrainingBonus }})
+          </template>
+          <template v-if="xpProgress.gradeChanges">
+            · {{ xpProgress.nextGrade }}
+          </template>
+        </span>
+        <span class="xp-caption-range">
+          Base do Nível {{ sheet.progression.level }}: {{ formatXp(xpProgress.currentLevelXp) }} XP
+        </span>
+      </div>
+
+      <!-- Persistent Level-Up Alert Banner -->
+      <div v-if="xpProgress.canLevelUp" class="xp-levelup-banner" role="alert">
+        <div class="xp-levelup-text">
+          <strong>Subida de nível disponível!</strong>
+          <span>
+            {{ sheet.personal.name }} já atingiu XP suficiente para passar do
+            <strong>Nível {{ sheet.progression.level }}</strong> para o
+            <strong>Nível {{ xpProgress.eligibleLevel }}</strong>
+            ({{ formatXp(xpProgress.currentXp) }} / {{ formatXp(getXpForLevel(xpProgress.eligibleLevel)) }} XP).
+            <template v-if="xpProgress.trainingBonusIncreases">
+              Bônus de Treinamento: +{{ sheet.progression.trainingBonus }} → +{{ xpProgress.nextTrainingBonus }}.
+            </template>
+          </span>
+        </div>
+        <button
+          type="button"
+          class="btn-xp-levelup"
+          :disabled="isSaving || isUpdatingXp"
+          @click="handleLevelUp(xpProgress.eligibleLevel)"
+        >
+          Subir para o Nível {{ xpProgress.eligibleLevel }}
+        </button>
+      </div>
+
+      <!-- Add XP Controls -->
+      <div class="xp-controls-row">
+        <form class="xp-add-form" @submit.prevent="handleAddXpSubmit">
+          <input
+            v-model="xpInput"
+            type="number"
+            min="1"
+            :max="MAX_EXPERIENCE"
+            step="1"
+            placeholder="Adicionar XP (ex: 500)"
+            class="xp-input"
+            aria-label="Quantidade de XP para adicionar"
+            :disabled="isSaving || isUpdatingXp"
+          />
+          <button
+            type="submit"
+            class="btn-xp-add"
+            :disabled="isSaving || isUpdatingXp"
+          >
+            {{ isUpdatingXp ? 'Salvando…' : '+ Adicionar XP' }}
+          </button>
+          <button
+            type="button"
+            class="btn-xp-remove"
+            title="Remover a quantidade informada de XP"
+            :disabled="isSaving || isUpdatingXp || localExperience <= 0"
+            @click="handleRemoveXpSubmit"
+          >
+            −
+          </button>
+        </form>
+
+        <div class="xp-quick-group" aria-label="Atalhos para adicionar XP">
+          <button
+            v-for="preset in XP_QUICK_AMOUNTS"
+            :key="preset"
+            type="button"
+            class="btn-vital-action btn-xp-quick"
+            :disabled="isSaving || isUpdatingXp"
+            @click="applyXpAmount(preset)"
+          >
+            +{{ formatXp(preset) }}
+          </button>
+        </div>
+      </div>
+
+      <p v-if="xpError" class="xp-status-msg is-error" role="alert">{{ xpError }}</p>
+      <p v-else-if="xpFeedback" class="xp-status-msg is-success" role="status">{{ xpFeedback }}</p>
+    </section>
 
     <!-- 6 Attributes Row (#10 & p. 17-18) -->
     <div class="attributes-grid-interactive">
@@ -4388,6 +5122,93 @@ const emitSheetUpdateDebounced = debounce(() => {
         </div>
       </div>
     </div>
+
+    <!-- Level-Up Alert Modal (in-app alert when added XP reaches a new level) -->
+    <div
+      v-if="levelUpAlert"
+      class="xp-alert-overlay"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="levelup-alert-title"
+      @click.self="levelUpAlert = null"
+    >
+      <div class="xp-alert-card">
+        <div class="xp-alert-header">
+          <span class="xp-alert-kicker">XP Suficiente Alcançado</span>
+          <h3 id="levelup-alert-title" class="xp-alert-title">
+            Pronto para subir para o Nível {{ levelUpAlert.toLevel }}!
+          </h3>
+        </div>
+        <p class="xp-alert-body">
+          Ao adicionar <strong>+{{ formatXp(levelUpAlert.addedAmount) }} XP</strong>,
+          <strong>{{ sheet.personal.name }}</strong> chegou a
+          <strong>{{ formatXp(levelUpAlert.currentXp) }} XP</strong>
+          (mínimo de {{ formatXp(levelUpAlert.requiredXp) }} XP para o Nível {{ levelUpAlert.toLevel }}).
+        </p>
+
+        <div class="xp-alert-stats">
+          <div class="xp-alert-stat">
+            <span>Nível</span>
+            <strong>{{ levelUpAlert.fromLevel }} → {{ levelUpAlert.toLevel }}</strong>
+          </div>
+          <div class="xp-alert-stat">
+            <span>Bônus de Treinamento</span>
+            <strong>+{{ levelUpAlert.fromBt }} → +{{ levelUpAlert.toBt }}</strong>
+          </div>
+          <div class="xp-alert-stat">
+            <span>Grau</span>
+            <strong>{{ levelUpAlert.toGrade }}</strong>
+          </div>
+        </div>
+
+        <p class="xp-alert-hint">
+          Ao confirmar, PV, PE, Defesa, Bônus de Treinamento e Grau serão recalculados e salvos. Você também pode abrir o editor para escolher novas habilidades e talentos do nível.
+        </p>
+
+        <div class="xp-alert-actions">
+          <button
+            type="button"
+            class="btn-xp-levelup"
+            :disabled="isSaving"
+            @click="handleLevelUp(levelUpAlert.toLevel)"
+          >
+            Subir para o Nível {{ levelUpAlert.toLevel }}
+          </button>
+          <button
+            type="button"
+            class="btn-xp-secondary"
+            @click="levelUpAlert = null; emit('edit', sheet)"
+          >
+            Editar Ficha
+          </button>
+          <button
+            type="button"
+            class="btn-cancel"
+            @click="levelUpAlert = null"
+          >
+            Depois
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Official Experience Table Modal -->
+    <ExperienceTableModal
+      :open="showXpTable"
+      :current-level="sheet.progression.level"
+      :current-xp="localExperience"
+      @close="showXpTable = false"
+    />
+
+    <!-- Dedicated Print View (mounted on body when printer button is clicked) -->
+    <CharacterSheetPrint
+      v-if="isPrintMode && printSummary"
+      :sheet="sheet"
+      :summary="printSummary"
+      :print-blocked-hint="printBlockedHint"
+      @print="triggerBrowserPrint"
+      @close="closePrintMode"
+    />
   </div>
 </template>
 
@@ -4403,6 +5224,8 @@ const emitSheetUpdateDebounced = debounce(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
   margin-bottom: 1.5rem;
 }
 
@@ -4413,6 +5236,37 @@ const emitSheetUpdateDebounced = debounce(() => {
   font-size: 0.9rem;
   cursor: pointer;
   padding: 0.4rem 0.2rem;
+}
+
+.btn-sheet-print {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border-hover);
+  color: var(--color-text-main);
+  border-radius: 6px;
+  padding: 0.5rem 0.9rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.btn-sheet-print:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  background-color: var(--color-bg-surface-elevated);
+}
+
+.btn-sheet-print:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.printer-mini-svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
 .btn-sheet-edit {
@@ -4429,6 +5283,7 @@ const emitSheetUpdateDebounced = debounce(() => {
 .sheet-top-right {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -6782,5 +7637,369 @@ const emitSheetUpdateDebounced = debounce(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
+}
+
+/* Experience & Progression Card */
+.xp-dashboard-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  background-color: var(--color-bg-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  padding: 1.25rem 1.5rem;
+  margin-bottom: 1.5rem;
+}
+
+.xp-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.xp-card-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.text-xp {
+  color: #c084fc;
+}
+
+.xp-numbers {
+  font-size: 1.35rem;
+  font-weight: 800;
+  color: var(--color-text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+.xp-numbers-sub {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.xp-card-header-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.xp-track-bar {
+  height: 10px;
+}
+
+.fill-xp {
+  background: linear-gradient(90deg, #9333ea, #e11d48);
+}
+
+.fill-xp-ready {
+  background: linear-gradient(90deg, #d97706, #fbbf24);
+}
+
+.xp-meta-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  font-size: 0.8rem;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.xp-caption-ready {
+  color: #fde68a;
+}
+
+.xp-caption-range {
+  color: var(--color-text-subtle);
+  font-size: 0.75rem;
+}
+
+.xp-levelup-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  padding: 0.85rem 1rem;
+  border-radius: 8px;
+  background-color: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fef3c7;
+}
+
+.xp-levelup-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.84rem;
+  line-height: 1.4;
+}
+
+.xp-levelup-text > strong {
+  color: #fbbf24;
+  font-size: 0.9rem;
+}
+
+.btn-xp-levelup {
+  background-color: #d97706;
+  color: #ffffff;
+  border: 1px solid #f59e0b;
+  border-radius: 6px;
+  padding: 0.55rem 1rem;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease;
+}
+
+.btn-xp-levelup:hover:not(:disabled) {
+  background-color: #b45309;
+}
+
+.btn-xp-levelup:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.xp-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding-top: 0.25rem;
+}
+
+.xp-add-form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  flex: 1;
+  min-width: 240px;
+}
+
+.xp-input {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 0.48rem 0.75rem;
+  color: var(--color-text-main);
+  font-size: 0.875rem;
+  width: 200px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.xp-input:focus {
+  border-color: var(--color-accent);
+}
+
+.btn-xp-add {
+  background-color: var(--color-accent);
+  color: #ffffff;
+  border: none;
+  border-radius: 6px;
+  padding: 0.5rem 0.95rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.btn-xp-add:hover:not(:disabled) {
+  background-color: var(--color-accent-hover);
+}
+
+.btn-xp-add:disabled,
+.btn-xp-remove:disabled,
+.btn-xp-secondary:disabled,
+.btn-xp-quick:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-xp-remove {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  border-radius: 6px;
+  width: 34px;
+  height: 34px;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.btn-xp-remove:hover:not(:disabled) {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.btn-xp-secondary {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border-hover);
+  color: var(--color-text-main);
+  border-radius: 6px;
+  padding: 0.45rem 0.8rem;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.btn-xp-secondary:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  background-color: var(--color-bg-surface-elevated);
+}
+
+.xp-quick-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.btn-xp-quick {
+  font-variant-numeric: tabular-nums;
+}
+
+.xp-status-msg {
+  font-size: 0.8rem;
+  padding: 0.45rem 0.7rem;
+  border-radius: 6px;
+}
+
+.xp-status-msg.is-error {
+  background-color: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
+.xp-status-msg.is-success {
+  background-color: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+/* Level-Up Alert Modal */
+.xp-alert-overlay {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(4, 7, 13, 0.78);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25rem;
+  z-index: 1250;
+}
+
+.xp-alert-card {
+  width: 100%;
+  max-width: 480px;
+  background-color: var(--color-bg-surface);
+  border: 1px solid rgba(245, 158, 11, 0.6);
+  border-radius: 12px;
+  padding: 1.5rem;
+  box-shadow: 0 24px 48px -12px rgba(0, 0, 0, 0.7);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.xp-alert-kicker {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #fbbf24;
+  margin-bottom: 0.2rem;
+}
+
+.xp-alert-title {
+  font-size: 1.3rem;
+  font-weight: 800;
+  color: var(--color-text-main);
+  line-height: 1.25;
+}
+
+.xp-alert-body {
+  font-size: 0.88rem;
+  color: var(--color-text-muted);
+  line-height: 1.5;
+}
+
+.xp-alert-body strong {
+  color: var(--color-text-main);
+}
+
+.xp-alert-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.xp-alert-stat {
+  background-color: var(--color-bg-base);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 0.6rem;
+  text-align: center;
+}
+
+.xp-alert-stat span {
+  display: block;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  color: var(--color-text-subtle);
+  font-weight: 600;
+}
+
+.xp-alert-stat strong {
+  display: block;
+  margin-top: 0.2rem;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: #fde68a;
+  font-variant-numeric: tabular-nums;
+}
+
+.xp-alert-hint {
+  font-size: 0.78rem;
+  color: var(--color-text-subtle);
+  line-height: 1.45;
+}
+
+.xp-alert-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+@media (max-width: 600px) {
+  .xp-dashboard-card {
+    padding: 1rem;
+  }
+
+  .xp-input {
+    width: 100%;
+    flex: 1;
+  }
+
+  .xp-alert-stats {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

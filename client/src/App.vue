@@ -8,7 +8,7 @@ import DashboardView from './components/DashboardView.vue';
 import CharacterEditor from './components/CharacterEditor.vue';
 import CharacterSheetView from './components/CharacterSheetView.vue';
 import DiceRollerWidget from './components/DiceRollerWidget.vue';
-import { useCharacterSheets } from './composables/useCharacterSheets';       // ← ./composables
+import { useCharacterSheets, type XpUpdatePayload, type XpUpdateResponse } from './composables/useCharacterSheets';       // ← ./composables
 
 const activeView = ref<ViewMode>('home');
 const userEmail = ref<string | null>(null);
@@ -25,6 +25,7 @@ const {
   load,
   create,
   update,
+  updateExperience,
   remove,
 } = useCharacterSheets();
 
@@ -113,11 +114,20 @@ const handleSaveCharacter = async (sheet: CharacterSheet) => {
 };
 
 const handleUpdateSheet = async (sheet: CharacterSheet) => {
-  // Chamado pelo CharacterSheetView (alterações de HP/PE, já com debounce)
+  // Chamado pelo CharacterSheetView (alterações de HP/PE/nível)
   const updated = await update(sheet);
   if (updated) {
     selectedSheet.value = updated;
   }
+};
+
+const handleSaveXp = async (payload: XpUpdatePayload): Promise<XpUpdateResponse | null> => {
+  if (!selectedSheet.value) return null;
+  const result = await updateExperience(selectedSheet.value.id, payload);
+  if (result) {
+    selectedSheet.value = result.ficha;
+  }
+  return result;
 };
 </script>
 
@@ -160,6 +170,8 @@ const handleUpdateSheet = async (sheet: CharacterSheet) => {
       v-else-if="activeView === 'sheet' && selectedSheet"
       :sheet="selectedSheet"
       :is-saving="saving"
+      :save-error="error"
+      :save-xp="handleSaveXp"
       @back="activeView = 'dashboard'"
       @edit="handleEditCharacter"
       @update-sheet="handleUpdateSheet"

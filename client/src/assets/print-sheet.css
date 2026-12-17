@@ -1,0 +1,790 @@
+/* ==========================================================================
+   Ficha FM — Folha de Estilos Específica para Impressão (A4)
+   Aplicada somente quando body.sheet-print-mode está ativo (clique na impressora).
+   ========================================================================== */
+
+@page {
+  size: A4 portrait;
+  margin: 10mm 11mm;
+}
+
+/* Oculta a interface interativa escura durante a visualização/impressão */
+body.sheet-print-mode {
+  background-color: #d7dce3 !important;
+  color: #111827 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+body.sheet-print-mode #app {
+  display: none !important;
+}
+
+body.sheet-print-mode .print-sheet-root,
+body.sheet-print-mode .print-sheet-root *,
+body.sheet-print-mode .print-sheet-root *::before,
+body.sheet-print-mode .print-sheet-root *::after {
+  box-sizing: border-box;
+}
+
+/* Barra superior exibida apenas em tela (oculta na impressão real) */
+body.sheet-print-mode .print-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.75rem 1.5rem;
+  background-color: #111723;
+  color: #f3f4f6;
+  border-bottom: 1px solid #222d42;
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+}
+
+body.sheet-print-mode .print-toolbar-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+body.sheet-print-mode .print-toolbar-title {
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: #f9fafb;
+}
+
+body.sheet-print-mode .print-toolbar-hint {
+  font-size: 0.78rem;
+  color: #fde68a;
+}
+
+body.sheet-print-mode .print-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+body.sheet-print-mode .print-tb-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  border-radius: 6px;
+  padding: 0.48rem 0.95rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid #334360;
+  background-color: #182132;
+  color: #f3f4f6;
+}
+
+body.sheet-print-mode .print-tb-btn:hover {
+  border-color: #64748b;
+}
+
+body.sheet-print-mode .print-tb-btn-primary {
+  background-color: #e11d48;
+  border-color: #e11d48;
+  color: #ffffff;
+}
+
+body.sheet-print-mode .print-tb-btn-primary:hover {
+  background-color: #be123c;
+  border-color: #be123c;
+}
+
+/* Container da folha A4 em tela */
+body.sheet-print-mode .print-sheet-wrapper {
+  padding: 1.5rem 1rem 3rem;
+}
+
+body.sheet-print-mode .print-sheet-page {
+  width: 100%;
+  max-width: 210mm;
+  margin: 0 auto;
+  background-color: #ffffff;
+  color: #111827;
+  padding: 10mm 11mm;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.2);
+  border-radius: 3px;
+  font-family: var(--font-sans, 'Segoe UI', system-ui, -apple-system, sans-serif);
+  font-size: 9.2pt;
+  line-height: 1.38;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Cabeçalho da Ficha */
+body.sheet-print-mode .ps-header {
+  display: flex;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 2.5px solid #6b1436;
+  margin-bottom: 10px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+body.sheet-print-mode .ps-avatar {
+  width: 62px;
+  height: 62px;
+  border-radius: 6px;
+  border: 1.5px solid #6b1436;
+  overflow: hidden;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #f3e8ee;
+  color: #6b1436;
+  font-weight: 800;
+  font-size: 16pt;
+}
+
+body.sheet-print-mode .ps-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+body.sheet-print-mode .ps-identity {
+  min-width: 0;
+  flex: 1;
+}
+
+body.sheet-print-mode .ps-system-kicker {
+  font-size: 7pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #6b1436;
+}
+
+body.sheet-print-mode .ps-char-name {
+  font-size: 18pt;
+  font-weight: 800;
+  color: #0f172a;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  margin: 1px 0 3px;
+}
+
+body.sheet-print-mode .ps-char-sub {
+  font-size: 8.6pt;
+  color: #334155;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+body.sheet-print-mode .ps-char-sub strong {
+  color: #0f172a;
+}
+
+body.sheet-print-mode .ps-header-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-shrink: 0;
+  text-align: right;
+  min-width: 155px;
+}
+
+body.sheet-print-mode .ps-level-box {
+  background-color: #6b1436;
+  color: #ffffff;
+  padding: 5px 10px;
+  border-radius: 5px;
+  width: 100%;
+  text-align: center;
+}
+
+body.sheet-print-mode .ps-level-label {
+  display: block;
+  font-size: 6.5pt;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.9;
+}
+
+body.sheet-print-mode .ps-level-value {
+  display: block;
+  font-size: 12pt;
+  font-weight: 800;
+  line-height: 1.15;
+}
+
+body.sheet-print-mode .ps-xp-meta {
+  font-size: 7.5pt;
+  color: #334155;
+  margin-top: 4px;
+}
+
+body.sheet-print-mode .ps-xp-meta strong {
+  color: #0f172a;
+}
+
+/* Faixa de Vitais & KPIs de Combate */
+body.sheet-print-mode .ps-vitals-grid {
+  display: grid;
+  grid-template-columns: 1.35fr 1.35fr repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-vital-box {
+  border: 1.2px solid #94a3b8;
+  border-radius: 4px;
+  padding: 5px 6px;
+  text-align: center;
+  background-color: #f8fafc;
+}
+
+body.sheet-print-mode .ps-vital-box.is-hp {
+  border-color: #9f1239;
+  background-color: #fff1f2;
+}
+
+body.sheet-print-mode .ps-vital-box.is-pe {
+  border-color: #1d4ed8;
+  background-color: #eff6ff;
+}
+
+body.sheet-print-mode .ps-vital-label {
+  display: block;
+  font-size: 6.4pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #475569;
+}
+
+body.sheet-print-mode .ps-vital-box.is-hp .ps-vital-label {
+  color: #881337;
+}
+
+body.sheet-print-mode .ps-vital-box.is-pe .ps-vital-label {
+  color: #1e3a8a;
+}
+
+body.sheet-print-mode .ps-vital-val {
+  display: block;
+  font-size: 12.5pt;
+  font-weight: 800;
+  color: #0f172a;
+  line-height: 1.2;
+}
+
+body.sheet-print-mode .ps-vital-sub {
+  display: block;
+  font-size: 6.5pt;
+  color: #475569;
+}
+
+body.sheet-print-mode .ps-rd-bar {
+  font-size: 7.6pt;
+  color: #1e293b;
+  background-color: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 4px 8px;
+  margin-bottom: 10px;
+  break-inside: avoid;
+}
+
+/* Atributos */
+body.sheet-print-mode .ps-attrs-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 8px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-attr-box {
+  border: 1.4px solid #334155;
+  border-radius: 5px;
+  padding: 5px 4px;
+  text-align: center;
+  background-color: #ffffff;
+}
+
+body.sheet-print-mode .ps-attr-abbr {
+  display: block;
+  font-size: 7pt;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #6b1436;
+  text-transform: uppercase;
+}
+
+body.sheet-print-mode .ps-attr-mod {
+  display: block;
+  font-size: 15pt;
+  font-weight: 800;
+  color: #0f172a;
+  line-height: 1.15;
+}
+
+body.sheet-print-mode .ps-attr-raw {
+  display: inline-block;
+  margin-top: 2px;
+  font-size: 7.3pt;
+  font-weight: 700;
+  color: #334155;
+  border-top: 1px solid #cbd5e1;
+  padding-top: 1px;
+  min-width: 34px;
+}
+
+/* Salvaguardas */
+body.sheet-print-mode .ps-saves-caption {
+  font-size: 6.4pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #475569;
+  margin-bottom: 3px;
+  break-after: avoid;
+}
+
+body.sheet-print-mode .ps-saves-row {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 11px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-save-cell {
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 3px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  font-size: 7.1pt;
+  background-color: #f8fafc;
+}
+
+body.sheet-print-mode .ps-save-cell.is-trained {
+  border-color: #6b1436;
+  background-color: #fdf2f6;
+}
+
+body.sheet-print-mode .ps-save-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: #334155;
+  font-weight: 600;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+body.sheet-print-mode .ps-save-val {
+  font-weight: 800;
+  color: #0f172a;
+  flex-shrink: 0;
+}
+
+/* Seções */
+body.sheet-print-mode .ps-section {
+  margin-bottom: 11px;
+}
+
+body.sheet-print-mode .ps-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background-color: #6b1436;
+  color: #ffffff;
+  font-size: 8pt;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 3.5px 8px;
+  border-radius: 3px;
+  margin: 0 0 6px;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+body.sheet-print-mode .ps-section-legend {
+  font-size: 6.6pt;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.92;
+}
+
+/* Perícias em 2 colunas */
+body.sheet-print-mode .ps-skills-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+body.sheet-print-mode .ps-skill-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 7.9pt;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-skill-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+body.sheet-print-mode .ps-skill-dot {
+  font-size: 7.5pt;
+  width: 10px;
+  text-align: center;
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+
+body.sheet-print-mode .ps-skill-row.is-treinado .ps-skill-dot,
+body.sheet-print-mode .ps-skill-row.is-especialista .ps-skill-dot {
+  color: #6b1436;
+}
+
+body.sheet-print-mode .ps-skill-name {
+  color: #1e293b;
+}
+
+body.sheet-print-mode .ps-skill-row.is-treinado .ps-skill-name,
+body.sheet-print-mode .ps-skill-row.is-especialista .ps-skill-name {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+body.sheet-print-mode .ps-skill-attr {
+  font-size: 6.8pt;
+  color: #64748b;
+  text-transform: uppercase;
+}
+
+body.sheet-print-mode .ps-skill-bonus {
+  font-weight: 800;
+  color: #0f172a;
+  min-width: 24px;
+  text-align: right;
+}
+
+/* Traços (Origem & Especialização) */
+body.sheet-print-mode .ps-traits-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+body.sheet-print-mode .ps-trait-box {
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 6px 8px;
+  background-color: #f8fafc;
+  font-size: 8pt;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-trait-box strong {
+  display: block;
+  font-size: 7.4pt;
+  text-transform: uppercase;
+  color: #6b1436;
+  margin-bottom: 2px;
+}
+
+/* Tabelas (Armas / Inventário) */
+body.sheet-print-mode .ps-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 7.9pt;
+}
+
+body.sheet-print-mode .ps-table thead th {
+  background-color: #f1f5f9;
+  color: #0f172a;
+  font-size: 7pt;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1.5px solid #64748b;
+}
+
+body.sheet-print-mode .ps-table tbody td {
+  padding: 4px 6px;
+  border-bottom: 1px solid #e2e8f0;
+  vertical-align: top;
+  color: #1e293b;
+}
+
+body.sheet-print-mode .ps-table tbody tr {
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-table .col-center {
+  text-align: center;
+}
+
+body.sheet-print-mode .ps-table .col-bold {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+body.sheet-print-mode .ps-cell-sub {
+  display: block;
+  font-size: 6.9pt;
+  color: #475569;
+  margin-top: 1px;
+}
+
+/* Aptidões */
+body.sheet-print-mode .ps-apt-levels {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-apt-box {
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 4px 6px;
+  text-align: center;
+  background-color: #f8fafc;
+}
+
+body.sheet-print-mode .ps-apt-name {
+  display: block;
+  font-size: 6.7pt;
+  font-weight: 700;
+  color: #334155;
+  text-transform: uppercase;
+}
+
+body.sheet-print-mode .ps-apt-pips {
+  display: block;
+  font-size: 8.5pt;
+  letter-spacing: 1px;
+  color: #6b1436;
+  margin-top: 1px;
+}
+
+/* Cartões de lista (Técnicas, Habilidades, Talentos, Votos) */
+body.sheet-print-mode .ps-cards-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+body.sheet-print-mode .ps-cards-list.is-single {
+  grid-template-columns: 1fr;
+}
+
+body.sheet-print-mode .ps-item-card {
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 5px 8px;
+  background-color: #ffffff;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-item-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  border-bottom: 1px solid #e2e8f0;
+  padding-bottom: 2px;
+  margin-bottom: 3px;
+}
+
+body.sheet-print-mode .ps-item-name {
+  font-size: 8.4pt;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+body.sheet-print-mode .ps-item-meta {
+  font-size: 6.9pt;
+  font-weight: 600;
+  color: #6b1436;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+body.sheet-print-mode .ps-item-stats {
+  font-size: 7.2pt;
+  color: #334155;
+  margin-bottom: 3px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+}
+
+body.sheet-print-mode .ps-item-desc {
+  font-size: 7.6pt;
+  color: #1e293b;
+  white-space: pre-line;
+  margin: 0;
+}
+
+body.sheet-print-mode .ps-item-note {
+  font-size: 7.1pt;
+  color: #475569;
+  font-style: italic;
+  margin: 2px 0 0;
+}
+
+/* Aspectos Pessoais */
+body.sheet-print-mode .ps-personal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 8pt;
+  padding: 5px 8px;
+  background-color: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  margin-bottom: 6px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-personal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+body.sheet-print-mode .ps-personal-box {
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 5px 8px;
+  font-size: 7.7pt;
+  white-space: pre-line;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-personal-box strong {
+  display: block;
+  font-size: 7pt;
+  text-transform: uppercase;
+  color: #6b1436;
+  margin-bottom: 2px;
+}
+
+/* Linhas para anotações à mão */
+body.sheet-print-mode .ps-notes-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  padding-top: 10px;
+  break-inside: avoid;
+}
+
+body.sheet-print-mode .ps-note-line {
+  border-bottom: 1px dashed #94a3b8;
+  height: 1px;
+}
+
+body.sheet-print-mode .ps-empty {
+  font-size: 7.7pt;
+  color: #64748b;
+  font-style: italic;
+  padding: 4px 2px;
+}
+
+body.sheet-print-mode .ps-footer {
+  margin-top: 12px;
+  padding-top: 5px;
+  border-top: 1px solid #cbd5e1;
+  display: flex;
+  justify-content: space-between;
+  font-size: 6.8pt;
+  color: #64748b;
+}
+
+/* Regras específicas para o motor de impressão do navegador / PDF */
+@media print {
+  html.sheet-print-mode,
+  body.sheet-print-mode {
+    background: #ffffff !important;
+    color: #111827 !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  body.sheet-print-mode #app,
+  body.sheet-print-mode .print-toolbar {
+    display: none !important;
+  }
+
+  body.sheet-print-mode .print-sheet-wrapper {
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+
+  body.sheet-print-mode .print-sheet-page {
+    max-width: none !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+  }
+
+  body.sheet-print-mode .ps-table thead {
+    display: table-header-group;
+  }
+}
+
+@media screen and (max-width: 768px) {
+  body.sheet-print-mode .print-sheet-page {
+    padding: 1rem;
+  }
+
+  body.sheet-print-mode .ps-vitals-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  body.sheet-print-mode .ps-attrs-grid,
+  body.sheet-print-mode .ps-saves-row {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  body.sheet-print-mode .ps-skills-grid,
+  body.sheet-print-mode .ps-traits-grid,
+  body.sheet-print-mode .ps-cards-list,
+  body.sheet-print-mode .ps-personal-grid {
+    grid-template-columns: 1fr;
+  }
+
+  body.sheet-print-mode .ps-apt-levels {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
