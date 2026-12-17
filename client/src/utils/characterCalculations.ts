@@ -153,15 +153,20 @@ export function calculateSkillBonus(
   return mod + trainingVal + other;
 }
 
-// Bônus de Teste de Resistência (Salvaguarda): Modificador de Atributo + (se treinado: BT) + Outros
+// Bônus de Teste de Resistência (Salvaguarda): Modificador de Atributo + (Treinado: BT / Mestre: BT + ⌊BT/2⌋) + Outros
 export function calculateSavingThrowBonus(
   attributeScore: number,
   isTrained: boolean,
   trainingBonus: number,
-  otherBonus: number = 0
+  otherBonus: number = 0,
+  isMaster: boolean = false
 ): number {
   const mod = calculateModifier(attributeScore);
-  const bt = isTrained ? trainingBonus : 0;
+  const bt = isMaster
+    ? trainingBonus + Math.floor(trainingBonus / 2)
+    : isTrained
+      ? trainingBonus
+      : 0;
   const other = Number(otherBonus) || 0;
   return mod + bt + other;
 }
