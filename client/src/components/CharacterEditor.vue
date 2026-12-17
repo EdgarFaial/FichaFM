@@ -1133,6 +1133,28 @@ const getSkillTotal = (attr: AttributeName, training: SkillTraining, otherBonus:
   return calculateSkillBonus(score, effTraining, calculatedTrainingBonus.value, extra);
 };
 
+const attentionSummary = computed(() => {
+  const percepcaoSkill = skills.value.find((s: Skill) => s.name === 'Percepção');
+  const perceptionBonus = percepcaoSkill
+    ? getSkillTotal(
+        percepcaoSkill.attribute,
+        percepcaoSkill.training,
+        percepcaoSkill.otherBonus || 0,
+        'Percepção'
+      )
+    : calculateModifier(getAttributeScore('sabedoria'));
+  const talentBonus = talentAuto.value.vitalsBonuses.attentionBonus;
+  const specBonus = specProfile.value.attentionDelta;
+  const otherBonus = talentBonus + specBonus;
+  return {
+    total: 10 + perceptionBonus + otherBonus,
+    perceptionBonus,
+    talentBonus,
+    specBonus,
+    otherBonus
+  };
+});
+
 // Testes de Resistência (Salvaguardas)
 const savingThrows = ref<SavingThrowsMap>(
   props.initialData?.savingThrows || {
@@ -1586,11 +1608,7 @@ const handleSave = () => {
     : (OFFICIAL_SPECIALIZATIONS.find(s => s.id === selectedSpecId.value) || OFFICIAL_SPECIALIZATIONS[0]);
 
   // Percepção total para Atenção (p. 18) + bônus de talentos (Atenção Infalível) + Especialização
-  const percepcaoSkill = skills.value.find((s: Skill) => s.name === 'Percepção');
-  const percepcaoBonus = percepcaoSkill
-    ? getSkillTotal('sabedoria', percepcaoSkill.training, percepcaoSkill.otherBonus || 0, 'Percepção')
-    : modSab.value;
-  const attention = 10 + percepcaoBonus + talentAuto.value.vitalsBonuses.attentionBonus + specProfile.value.attentionDelta;
+  const attention = attentionSummary.value.total;
 
   const sheet: CharacterSheet = {
     id: props.initialData?.id || `char-${Date.now()}`,
@@ -2793,6 +2811,14 @@ const handleSave = () => {
             <span class="summary-label">Integridade da Alma</span>
             <span class="summary-value">{{ vitals.maxHp }}</span>
             <span class="summary-formula">Igual ao máximo de Pontos de Vida (p. 20){{ talentAuto.vitalsBonuses.soulRdBonus > 0 ? ` · RD Alma ${talentAuto.vitalsBonuses.soulRdBonus}` : '' }}</span>
+          </div>
+
+          <div class="summary-item">
+            <span class="summary-label">Atenção</span>
+            <span class="summary-value">{{ attentionSummary.total }}</span>
+            <span class="summary-formula">
+              10 + Percepção ({{ attentionSummary.perceptionBonus >= 0 ? `+${attentionSummary.perceptionBonus}` : attentionSummary.perceptionBonus }}){{ attentionSummary.talentBonus > 0 ? ` + ${attentionSummary.talentBonus} Talento` : '' }}{{ attentionSummary.specBonus !== 0 ? ` ${attentionSummary.specBonus > 0 ? `+ ${attentionSummary.specBonus}` : `- ${Math.abs(attentionSummary.specBonus)}`} Espec.` : '' }}
+            </span>
           </div>
         </div>
       </div>
