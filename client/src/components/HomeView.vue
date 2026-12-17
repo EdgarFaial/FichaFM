@@ -34,11 +34,6 @@ const emit = defineEmits<{
             Ver Recursos
           </a>
         </div>
-
-        <div class="env-notice">
-          <span class="notice-icon">ℹ</span>
-          <span>Pronto para uso. As variáveis de ambiente do banco de dados podem ser configuradas a qualquer momento.</span>
-        </div>
       </div>
 
       <div class="hero-media">
@@ -187,24 +182,6 @@ const emit = defineEmits<{
 .cta-secondary:hover {
   border-color: var(--color-border-hover);
   background-color: var(--color-bg-surface);
-}
-
-.env-notice {
-  display: flex;
-  align-items: center;
-  gap: 0.6rem;
-  font-size: 0.825rem;
-  color: var(--color-text-subtle);
-  background-color: var(--color-bg-surface);
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  padding: 0.5rem 0.85rem;
-  max-width: 500px;
-}
-
-.notice-icon {
-  color: var(--color-accent);
-  font-weight: bold;
 }
 
 /* Media */
