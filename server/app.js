@@ -14,7 +14,7 @@ const JWTService = require('./src/JWTService');
 const UserService = require('./src/UserService');
 const UserController = require('./src/UserController');
 
-const port = 3000;
+const port = process.env.RENDER ? (Number(process.env.PORT) || 3000) : 3000;
 const host = '0.0.0.0';
 const app = express();
 
@@ -47,6 +47,7 @@ app.use(cors({
                 parsed.hostname === 'localhost' ||
                 parsed.hostname === '127.0.0.1' ||
                 parsed.hostname.endsWith('.vercel.app') ||
+                parsed.hostname.endsWith('.onrender.com') ||
                 parsed.hostname.endsWith('.run.app') ||
                 (appHost && parsed.hostname === appHost);
             return callback(null, allowed);

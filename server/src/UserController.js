@@ -38,6 +38,7 @@ class UserController {
                     parsed.hostname === 'localhost' ||
                     parsed.hostname === '127.0.0.1' ||
                     parsed.hostname.endsWith('.vercel.app') ||
+                    parsed.hostname.endsWith('.onrender.com') ||
                     parsed.hostname.endsWith('.run.app') ||
                     (appHost && parsed.hostname === appHost);
                 if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && isAllowedHost) {

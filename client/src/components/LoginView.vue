@@ -32,6 +32,7 @@ const handleOAuthMessage = (event: MessageEvent) => {
     origin &&
     origin !== window.location.origin &&
     !origin.endsWith('.vercel.app') &&
+    !origin.endsWith('.onrender.com') &&
     !origin.endsWith('.run.app') &&
     !origin.includes('localhost')
   ) {
