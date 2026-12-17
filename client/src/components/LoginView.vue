@@ -149,30 +149,6 @@ const handleGoogleLogin = async () => {
   }
 };
 
-const handleGoogleSimulation = async (simulatedEmail: string = 'usuario.google@gmail.com') => {
-  try {
-    const response = await fetch('/api/google-login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: simulatedEmail, googleId: 'simulated-google-id' })
-    });
-    const data = await response.json();
-    if (data.token) {
-      localStorage.setItem('ficha_token', data.token);
-      localStorage.setItem('ficha_user_email', data.email);
-      showGoogleConfigModal.value = false;
-      successMessage.value = 'Login com Google (Modo de Teste) efetuado!';
-      setTimeout(() => {
-        emit('login-success', data.email);
-      }, 400);
-    }
-  } catch {
-    localStorage.setItem('ficha_token', 'google-test-token');
-    localStorage.setItem('ficha_user_email', simulatedEmail);
-    emit('login-success', simulatedEmail);
-  }
-};
-
 const handleDemoAccess = () => {
   const demoEmail = email.value.trim() || 'feiticeiro@demonstracao.com';
   localStorage.setItem('ficha_token', 'demo-token-12345');
@@ -352,16 +328,16 @@ const handleDemoAccess = () => {
           <code>{{ googleRedirectUri }}</code>
         </p>
         <p class="modal-dialog-text">
-          Como você passará as variáveis depois, você pode clicar abaixo para testar o fluxo completo de entrada agora mesmo com uma conta de teste do Google:
+          Enquanto as credenciais não estiverem configuradas, você pode entrar pelo formulário com e-mail e senha ou usar o Modo Demonstração.
         </p>
 
         <div class="modal-dialog-actions">
           <button 
             type="button" 
             class="btn-google-sim" 
-            @click="handleGoogleSimulation('edgarofaialm@gmail.com')"
+            @click="showGoogleConfigModal = false; handleDemoAccess()"
           >
-            Entrar como edgarofaialm@gmail.com
+            Entrar no Modo Demonstração
           </button>
           <button 
             type="button" 

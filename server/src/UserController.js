@@ -14,7 +14,6 @@ class UserController {
     registrarRotas() {
         this.router.post("/register", this.registrar.bind(this));
         this.router.post("/login", this.login.bind(this));
-        this.router.post("/google-login", this.googleLogin.bind(this));
         this.router.get("/auth/google/url", this.googleAuthUrl.bind(this));
         this.router.get("/validate", this.JwtService.validar.bind(this.JwtService), this.validarToken.bind(this));
 
@@ -234,21 +233,6 @@ class UserController {
     }
 
     // ---------- Auth ----------
-    async googleLogin(req, resp) {
-        const email = req.body?.email;
-        const googleId = typeof req.body?.googleId === 'string' ? req.body.googleId : 'google-user';
-        if (typeof email !== 'string' || !email.trim()) {
-            return resp.status(400).json({ message: "E-mail do Google não informado" });
-        }
-        try {
-            const user = await this.UserService.ensureOAuthUser(googleId, email.trim());
-            const token = this.JwtService.criarToken(user.email, user._id);
-            return resp.status(200).json({ email: user.email, token });
-        } catch (e) {
-            return resp.status(500).json({ message: "Erro ao autenticar com Google: " + e.message });
-        }
-    }
-
     async registrar(req, resp) {
         const { email, password, senha } = req.body || {};
         const pass = password || senha;
